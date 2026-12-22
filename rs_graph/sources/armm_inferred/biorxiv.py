@@ -13,7 +13,6 @@ from __future__ import annotations
 import gzip
 import io
 import random
-import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -29,20 +28,18 @@ from . import annotation_sheet, jats, utils
 
 ###############################################################################
 
+# Stays "biorxiv-github": it labels rows in the RS-Graph database and the saved files
 SOURCE_NAME = "biorxiv-github"
 SERVER = "biorxiv"
 BUCKET = "biorxiv-src-monthly"
-BUCKET_REGION = "us-east-1"
 DEFAULT_SAMPLE_SIZE = 1000
-DEFAULT_SEED = 20261222
+DEFAULT_SEED = utils.DEFAULT_SEED
 DEFAULT_SCAN_SIZE = 8000
 FETCH_WORKERS = 32
 RANGE_BLOCK_BYTES = 256 * 1024
 BIORXIV_API = "https://api.biorxiv.org/details"
 API_WORKERS = 4
 API_TIMEOUT_SECONDS = 30
-
-PairKey = utils.PairKey
 
 ARTICLES_SCHEMA: dict[str, Any] = {
     "meca_key": pl.String,
@@ -87,65 +84,6 @@ def scan_frame(
 # Step 3: range-read the JATS XML out of each MECA zip
 
 
-_thread_local = threading.local()
-
-
-def _s3_client() -> Any:
-    if not hasattr(_thread_local, "s3"):
-        import boto3
-
-        _thread_local.s3 = boto3.client("s3", region_name=BUCKET_REGION)
-    return _thread_local.s3
-
-
-class S3RangeFile(io.RawIOBase):
-    """A seekable read-only file over one requester-pays S3 object."""
-
-    def __init__(self, key: str, size: int, bucket: str = BUCKET) -> None:
-        self.key, self.size, self.bucket, self.pos = key, size, bucket, 0
-        self.n_requests = 0
-
-    def seekable(self) -> bool:
-        """Report that seeking is supported."""
-        return True
-
-    def readable(self) -> bool:
-        """Report that reading is supported."""
-        return True
-
-    def tell(self) -> int:
-        """Return the current offset."""
-        return self.pos
-
-    def seek(self, offset: int, whence: int = 0) -> int:
-        """Move to an offset, as io does."""
-        base = {0: 0, 1: self.pos, 2: self.size}[whence]
-        self.pos = base + offset
-        return self.pos
-
-    def readinto(self, buffer: Any) -> int:
-        """Fill the buffer with one ranged read."""
-        n = len(buffer)
-        if n == 0 or self.pos >= self.size:
-            return 0
-        end = min(self.pos + n, self.size) - 1
-        data = self._get(self.pos, end)
-        buffer[: len(data)] = data
-        self.pos += len(data)
-        return len(data)
-
-    @backoff.on_exception(backoff.expo, Exception, max_tries=4)
-    def _get(self, start: int, end: int) -> bytes:
-        self.n_requests += 1
-        response = _s3_client().get_object(
-            Bucket=self.bucket,
-            Key=self.key,
-            Range=f"bytes={start}-{end}",
-            RequestPayer="requester",
-        )
-        return response["Body"].read()
-
-
 def _jats_member(zf: zipfile.ZipFile) -> zipfile.ZipInfo | None:
     xmls = [
         info
@@ -165,7 +103,7 @@ def fetch_jats(key: str, size: int, cache_dir: Path) -> bytes | None:
     if xml_path.exists():
         return gzip.decompress(xml_path.read_bytes())
 
-    raw = io.BufferedReader(S3RangeFile(key, size), buffer_size=RANGE_BLOCK_BYTES)
+    raw = io.BufferedReader(utils.S3RangeFile(BUCKET, key, size), buffer_size=RANGE_BLOCK_BYTES)
     try:
         with zipfile.ZipFile(raw) as zf:
             member = _jats_member(zf)
@@ -184,7 +122,7 @@ def fetch_jats(key: str, size: int, cache_dir: Path) -> bytes | None:
 
 def _first_text(root: Any, tag: str, **attrs: str) -> str | None:
     for el in root.iter():
-        if jats.local(el) == tag and all(el.get(k) == v for k, v in attrs.items()):
+        if jats.tag_name(el) == tag and all(el.get(k) == v for k, v in attrs.items()):
             text = " ".join("".join(el.itertext()).split())
             if text:
                 return text
@@ -194,14 +132,14 @@ def _first_text(root: Any, tag: str, **attrs: str) -> str | None:
 def _article_fields(root: Any) -> dict[str, Any]:
     year: int | None = None
     for el in root.iter():
-        if jats.local(el) == "pub-date":
+        if jats.tag_name(el) == "pub-date":
             value = jats.child_text(el, "year")
             if value.isdigit():
                 year = int(value)
                 break
-    body = next((el for el in root.iter() if jats.local(el) == "body"), None)
+    body = next((el for el in root.iter() if jats.tag_name(el) == "body"), None)
     n_paragraphs = (
-        sum(1 for el in body.iter() if jats.local(el) == "p") if body is not None else 0
+        sum(1 for el in body.iter() if jats.tag_name(el) == "p") if body is not None else 0
     )
     return {
         "doi": utils.clean_doi(_first_text(root, "article-id", **{"pub-id-type": "doi"})),
@@ -347,10 +285,6 @@ def sample_articles(
             pl.col("section").unique().sort().alias("sections"),
             pl.len().alias("n_mentions"),
             pl.col("context").alias("contexts"),
-            pl.col("section")
-            .is_in(list(jats.AVAILABILITY_SECTIONS))
-            .any()
-            .alias("in_availability_statement"),
         )
         .with_columns(("https://github.com/" + pl.col("repo_identifier")).alias("repo_url"))
     )
@@ -363,7 +297,8 @@ def sample_articles(
         .alias("published_doi")
     )
 
-    kept = utils.drop_pairs_already_in_rs_graph(pairs, ("doi", "published_doi"))
+    pairs = utils.add_primary_and_alternate_dois(pairs)
+    kept = utils.drop_pairs_already_in_rs_graph(pairs)
 
     stats = {
         "scanned_mecas": len(articles_df),
@@ -391,52 +326,14 @@ def prepare_pairs(
 ) -> tuple[pl.DataFrame, dict[str, int], list[types.ErrorResult]]:
     """Sample, dedup and enrich pairs; return them with the ARMM input text, ready to score."""
     pairs, stats = sample_articles(articles_df, hits_df, sample_size, seed, cache_dir)
-    pair_rows = pairs.to_dicts()
-    articles = utils.fetch_articles(
-        sorted({row["doi"] for row in pair_rows}), open_alex_tokens_file, cache_dir, SOURCE_NAME
+    enrichment = utils.enrich_pairs(
+        pairs, SOURCE_NAME, github_tokens_file, open_alex_tokens_file, cache_dir
     )
-    repos = utils.fetch_repos(
-        sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
-        github_tokens_file,
-        cache_dir,
-        SOURCE_NAME,
-    )
-
-    errors: dict[PairKey, types.ErrorResult] = {}
-    rows: list[dict[str, Any]] = []
-    for row in pair_rows:
-        key = (row["doi"], row["repo_identifier"])
-        article_result = articles[row["doi"]]
-        repo_result = repos[row["repo_identifier"]]
-        fields: dict[str, Any] = {}
-        text: str | None = None
-        if isinstance(article_result, types.ErrorResult):
-            errors[key] = article_result
-        elif isinstance(repo_result, types.ErrorResult):
-            errors[key] = repo_result
-        else:
-            built = utils.build_model_inputs(
-                key, article_result, repo_result, SOURCE_NAME, with_text=True
-            )
-            if isinstance(built, types.ErrorResult):
-                errors[key] = built
-            else:
-                fields = built.fields
-                text = built.text
-        error = errors.get(key)
-        rows.append(
-            {
-                **row,
-                "enrichment_ok": text is not None,
-                "error_step": error.step if error else None,
-                **fields,
-                "armm_text": text,
-            }
-        )
-    table = pl.DataFrame(rows, infer_schema_length=None)
-    stats["enriched_pairs"] = int(table["enrichment_ok"].sum())
-    print(f"Enriched ok: {stats['enriched_pairs']}; enrichment errors: {len(errors)}")
-    return table, stats, list(errors.values())
+    # The text goes to EC2 (or a GPU) for scoring, where the enrichment objects are not needed
+    texts = {key: utils.armm_input_text(p) for key, p in enrichment.armm_inputs.items()}
+    table = utils.add_column_by_pair(enrichment.table, "armm_text", texts, pl.String)
+    stats["enriched_pairs"] = len(texts)
+    return table, stats, enrichment.errors
 
 
 ###############################################################################
@@ -444,33 +341,12 @@ def prepare_pairs(
 
 
 def attach_scores(table: pl.DataFrame, scores: pl.DataFrame) -> pl.DataFrame:
-    """Join (doi, repo_identifier, label, score) rows onto the prepared pairs."""
-    from sci_soft_models.binary_article_repo_em import get_model_details
-
-    details = get_model_details("optimized")
-    joined = table.join(
-        scores.select("doi", "repo_identifier", "label", "score"),
-        on=["doi", "repo_identifier"],
-        how="left",
-    )
-    # sci_soft_models reports a confidence only for "match" predictions
-    return (
-        joined.with_columns(
-            pl.col("label").alias("armm_label"),
-            pl.when(pl.col("label") == "match").then(pl.col("score")).alias("armm_confidence"),
-            pl.lit(details.name).alias("armm_model_name"),
-            pl.lit(details.version).alias("armm_model_version"),
-        )
-        .with_columns(
-            (
-                (pl.col("armm_label") == "match")
-                & (pl.col("armm_confidence") >= utils.ARMM_THRESHOLD)
-            )
-            .fill_null(False)
-            .alias("pass_09994")
-        )
-        .drop("label", "score")
-    )
+    """Add the ARMM columns from (doi, repo_identifier, label, score) rows scored elsewhere."""
+    by_pair = {
+        (row["doi"], row["repo_identifier"]): (row["label"], row["score"])
+        for row in scores.to_dicts()
+    }
+    return utils.add_armm_columns(table, by_pair)
 
 
 def run_sample(
@@ -498,12 +374,8 @@ def run_sample(
     if stats is not None:
         stats.update(sample_stats)
     ready = table.filter(pl.col("armm_text").is_not_null())
-    results = utils.score_armm_texts(ready["armm_text"].to_list())
-    scores = ready.select("doi", "repo_identifier").with_columns(
-        pl.Series("label", [label for label, _ in results]),
-        pl.Series("score", [score for _, score in results]),
-    )
-    return attach_scores(table, scores), articles_df, hits_df, errors
+    texts = {(row["doi"], row["repo_identifier"]): row["armm_text"] for row in ready.to_dicts()}
+    return utils.add_armm_columns(table, utils.score_armm(texts)), articles_df, hits_df, errors
 
 
 ###############################################################################
@@ -516,27 +388,21 @@ def make_annotation_sheet(
     review_dir: str = "../rs-graph-biorxiv/review",
 ) -> pl.DataFrame:
     """Write Eva's link-location sheet for matched pairs; return taken and pool counts."""
-    has_published_doi = pl.col("published_doi").is_not_null()
-    pairs = (
-        pl.read_parquet(scored_path)
-        .filter(pl.col("armm_label") == "match")
-        .with_columns(
-            pl.col("meca_key").alias("article_id"),
-            pl.when(has_published_doi)
-            .then(pl.col("published_doi"))
-            .otherwise(pl.col("doi"))
-            .alias("primary_doi"),
-            pl.when(has_published_doi).then(pl.col("doi")).alias("alternate_doi"),
-            ("https://www.biorxiv.org/content/" + pl.col("doi")).alias("article_url"),
-        )
+    matched = pl.read_parquet(scored_path).filter(
+        pl.col("enrichment_ok") & (pl.col("armm_label") == "match")
+    )
+    pairs = utils.drop_pairs_already_in_rs_graph(
+        utils.add_primary_and_alternate_dois(matched)
+    ).with_columns(
+        pl.col("meca_key").alias("article_id"),
+        ("https://www.biorxiv.org/content/" + pl.col("doi")).alias("article_url"),
     )
     hits = pl.read_parquet(hits_path).rename({"meca_key": "article_id"})
-    return annotation_sheet.write_annotation_sheet(
-        pairs, hits, "biorxiv", Path(review_dir), jats.AVAILABILITY_SECTIONS
-    )
+    return annotation_sheet.write_annotation_sheet(pairs, hits, "biorxiv", Path(review_dir))
 
 
 ###############################################################################
+# Step 10: the dataset
 
 
 def get_dataset(
@@ -563,21 +429,18 @@ def get_dataset(
         types.BasicRepositoryDocumentPair(
             source=SOURCE_NAME,
             repo_url=row["repo_url"],
-            paper_doi=row["published_doi"] or row["doi"],
+            paper_doi=row["primary_doi"],
             paper_extra_data={
                 "armm_confidence": row["armm_confidence"],
                 "armm_model_name": row["armm_model_name"],
                 "armm_model_version": row["armm_model_version"],
                 "published_doi": row["published_doi"],
                 "preprint_doi": row["doi"],
-                "alternate_doi": row["doi"] if row["published_doi"] else None,
+                "alternate_doi": row["alternate_doi"],
                 "meca_key": row["meca_key"],
             },
         )
-        for row in scored.filter(
-            (pl.col("armm_label") == "match")
-            & (pl.col("armm_confidence") >= utils.ARMM_THRESHOLD)
-        ).to_dicts()
+        for row in scored.filter(pl.col("pass_09994")).to_dicts()
     ]
     print(f"Total matched at >= {utils.ARMM_THRESHOLD}: {len(pairs)}")
     print(f"Total errored: {len(errors)}")

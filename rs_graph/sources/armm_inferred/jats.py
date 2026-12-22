@@ -13,9 +13,6 @@ from . import utils
 
 ###############################################################################
 
-CONTEXT_CHARS = 200
-AVAILABILITY_SECTIONS = ("availability_statement", "code_availability", "data_availability")
-
 Element = etree._Element
 
 # Columns of a hits table besides each source's own article ID column
@@ -70,7 +67,7 @@ OUTER_SECTIONS = {"body": "body_other", "back": "back_other", "front": "front_ot
 # XML helpers
 
 
-def local(el: Element) -> str:
+def tag_name(el: Element) -> str:
     """Return an element's tag without its namespace."""
     tag = el.tag
     return tag.rpartition("}")[2] if isinstance(tag, str) else ""
@@ -79,7 +76,7 @@ def local(el: Element) -> str:
 def child_text(el: Element, child_tag: str) -> str:
     """Return the whitespace-collapsed text of an element's children with this tag."""
     return " ".join(
-        " ".join("".join(c.itertext()).split()) for c in el if local(c) == child_tag
+        " ".join("".join(c.itertext()).split()) for c in el if tag_name(c) == child_tag
     )
 
 
@@ -102,7 +99,7 @@ def doi_and_year(root: Element) -> tuple[str | None, int | None]:
     doi: str | None = None
     year: int | None = None
     for el in root.iter():
-        tag = local(el)
+        tag = tag_name(el)
         if doi is None and tag == "article-id" and el.get("pub-id-type") == "doi" and el.text:
             doi = el.text
         elif year is None and tag == "pub-date":
@@ -116,6 +113,7 @@ def doi_and_year(root: Element) -> tuple[str | None, int | None]:
 
 
 def _availability_rule(el: Element, tag: str) -> str | None:
+    """Return code_availability or data_availability for an availability section or field."""
     if tag == "custom-meta":
         label = child_text(el, "meta-name")
         is_availability = "availability" in label.lower()
@@ -156,11 +154,11 @@ SECTION_RULES: list[Callable[[Element, str], str | None]] = [
 def _classify_section(ancestors: list[Element]) -> str:
     """Name the section of a link from its ancestors, innermost meaningful ancestor first."""
     for el in ancestors:
-        tag = local(el)
+        tag = tag_name(el)
         for rule in SECTION_RULES:
             if section := rule(el, tag):
                 return section
-    tags = {local(el) for el in ancestors}
+    tags = {tag_name(el) for el in ancestors}
     for tag, section in OUTER_SECTIONS.items():
         if tag in tags:
             return section
@@ -169,12 +167,12 @@ def _classify_section(ancestors: list[Element]) -> str:
 
 def _context(ancestors: list[Element], url: str) -> str:
     """Return the text around the link inside its nearest paragraph-like ancestor."""
-    holder = next((el for el in ancestors if local(el) in PARAGRAPH_TAGS), ancestors[0])
+    holder = next((el for el in ancestors if tag_name(el) in PARAGRAPH_TAGS), ancestors[0])
     text = " ".join("".join(holder.itertext()).split())
     url_without_scheme = re.sub(r"^https?://", "", url.lower())
     index = text.lower().find(url_without_scheme)
-    start = max(0, index - CONTEXT_CHARS // 2) if index >= 0 else 0
-    return text[start : start + CONTEXT_CHARS]
+    start = max(0, index - utils.CONTEXT_CHARS // 2) if index >= 0 else 0
+    return text[start : start + utils.CONTEXT_CHARS]
 
 
 ###############################################################################
@@ -201,7 +199,7 @@ def extract_github_links(root: Element) -> list[dict[str, str]]:
                     hits[(url, section)] = {
                         "url": url,
                         "section": section,
-                        "element_tag": local(el),
+                        "element_tag": tag_name(el),
                         "context": _context(ancestors, url),
                     }
     return list(hits.values())

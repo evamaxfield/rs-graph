@@ -3,6 +3,7 @@
 Steps: list preprints through the API, download each PDF, find GitHub links by heading-based
 section, group links into (DOI, repository) pairs, drop pairs RS-Graph already has, enrich
 through OpenAlex and GitHub, and score with the ARMM.
+It has no annotation sheet yet; add make_annotation_sheet as pmc.py does when one is needed.
 Outputs and run scripts live in research/rs-graph-eartharxiv/.
 """
 
@@ -25,24 +26,16 @@ from . import utils
 
 ###############################################################################
 
+# Stays "eartharxiv-github": it labels rows in the RS-Graph database and the saved files
 SOURCE_NAME = "eartharxiv-github"
 API_URL = "https://eartharxiv.org/api/preprints/"
 SITE_URL = "https://eartharxiv.org"
 API_PAGE_SIZE = 500
 FETCH_WORKERS = 4
 MAX_PDF_BYTES = 150 * 1024 * 1024
-CONTEXT_CHARS = 200
 HEADING_MAX_CHARS = 70
-AVAILABILITY_SECTIONS = ("availability_statement", "code_availability", "data_availability")
 PLATFORM_SECTION = "platform_supplementary_link"
 
-PairKey = utils.PairKey
-
-# A URL broken over a line after /, _ or - continues on the next line
-BROKEN_URL_PATTERN = re.compile(
-    r"((?:github\.(?:com|io))/(?:[^\s<>\"']*?[/_\-])?)[ \t]*\n(?=[A-Za-z0-9_\-./])",
-    re.IGNORECASE,
-)
 NUMBERING = r"^(?:(?:\d+(?:\.\d+)*|[IVXivx]+|[A-Z])[.)]?\s+)?"
 AVAILABILITY_PATTERN = re.compile(
     NUMBERING + r"(?:(?:data|code|software|model|resources?|materials?)"
@@ -139,7 +132,7 @@ def load_preprints(cache_dir: Path, refresh: bool = False) -> list[dict[str, Any
     records: list[dict[str, Any]] = []
     url: str | None = f"{API_URL}?limit={API_PAGE_SIZE}&offset=0"
     while url:
-        response = utils.get(url)
+        response = utils.http_get(url)
         assert response is not None
         data = response.json()
         for record in data["results"]:
@@ -177,7 +170,7 @@ def fetch_pdf(pk: int, url: str, cache_dir: Path) -> bytes | None:
     if path.exists():
         return path.read_bytes()
     # Some newer file versions are not public yet; the caller tries the next one
-    response = utils.get(url)
+    response = utils.http_get(url)
     if response is None:
         return None
     utils.write_atomic(path, response.content)
@@ -190,7 +183,7 @@ def fetch_pdf(pk: int, url: str, cache_dir: Path) -> bytes | None:
 
 def _urls_in(text: str) -> list[str]:
     """Return GitHub URLs in the text, rejoining any URL a PDF line break split."""
-    return utils.find_github_urls(BROKEN_URL_PATTERN.sub(r"\1", text))
+    return utils.find_github_urls(utils.join_lines(text.split("\n"), separator="\n")[0])
 
 
 def _heading_section(line: str) -> str | None:
@@ -220,13 +213,11 @@ def _context(text: str, url: str) -> str:
     flat = " ".join(text.split())
     core = re.sub(r"^https?://", "", url.lower())
     index = flat.lower().find(core[:40])
-    start = max(0, index - CONTEXT_CHARS // 2) if index >= 0 else 0
-    return flat[start : start + CONTEXT_CHARS]
+    start = max(0, index - utils.CONTEXT_CHARS // 2) if index >= 0 else 0
+    return flat[start : start + utils.CONTEXT_CHARS]
 
 
 LINE_NUMBER_PATTERN = re.compile(r"^\s*\d{1,4}\s*$")
-# A trailing full stop usually ends the sentence, so only these mark a cut URL
-URL_SEPARATORS = "/_-"
 
 
 def _clean_block_text(text: str) -> str:
@@ -236,15 +227,11 @@ def _clean_block_text(text: str) -> str:
 
 
 def _join_next_block(text: str, next_text: str | None) -> str:
-    """Join a URL cut off after /, _ or - at a block end to the next block's first token."""
-    stripped = text.rstrip()
-    if not next_text or not stripped or stripped[-1] not in URL_SEPARATORS:
+    """Join a link cut off at a block end to the next block's first token."""
+    if not next_text or not utils.ends_in_cut_link(text.rstrip()):
         return text
-    tail = stripped.split()[-1] if stripped.split() else ""
-    if "github" not in tail.lower():
-        return text
-    first = next_text.strip().split()[0] if next_text.strip() else ""
-    return f"{stripped}{first}" if first else text
+    first = next_text.split(maxsplit=1)
+    return f"{text.rstrip()}{first[0]}" if first else text
 
 
 def _url_key(url: str) -> str:
@@ -336,7 +323,9 @@ def _platform_hits(record: dict[str, Any]) -> list[dict[str, Any]]:
                     "section": PLATFORM_SECTION,
                     "origin": "api_supplementary_files",
                     "page": None,
-                    "context": f"{supp.get('label') or ''}: {supp.get('url')}"[:CONTEXT_CHARS],
+                    "context": f"{supp.get('label') or ''}: {supp.get('url')}"[
+                        : utils.CONTEXT_CHARS
+                    ],
                 }
             )
     return hits
@@ -449,7 +438,7 @@ def parse_hits(
 
 
 ###############################################################################
-# Step 5: pairs (dedup against RS-Graph: utils.drop_pairs_already_in_rs_graph)
+# Step 5: pairs (callers drop pairs RS-Graph has with utils.drop_pairs_already_in_rs_graph)
 
 
 def build_pairs(articles_df: pl.DataFrame, hits_df: pl.DataFrame) -> pl.DataFrame:
@@ -474,138 +463,38 @@ def build_pairs(articles_df: pl.DataFrame, hits_df: pl.DataFrame) -> pl.DataFram
             pl.col("origin").unique().sort().alias("origins"),
             pl.len().alias("n_mentions"),
             pl.col("context").alias("contexts"),
-            pl.col("section")
-            .is_in(list(AVAILABILITY_SECTIONS))
-            .any()
-            .alias("in_availability_statement"),
             (pl.col("section") == PLATFORM_SECTION).any().alias("in_platform_metadata"),
         )
         .with_columns(("https://github.com/" + pl.col("repo_identifier")).alias("repo_url"))
+        .pipe(utils.add_primary_and_alternate_dois)
     )
 
 
 ###############################################################################
-# Step 6: enrichment and ARMM scoring (author-developer matching skipped)
-
-
-def enrich_pairs(
-    pairs: pl.DataFrame,
-    github_tokens_file: str,
-    open_alex_tokens_file: str,
-    cache_dir: Path,
-) -> tuple[dict[PairKey, Any], dict[PairKey, dict[str, Any]], dict[PairKey, types.ErrorResult]]:
-    """Fetch OpenAlex and GitHub data for each pair and build the ARMM inputs."""
-    rows = pairs.to_dicts()
-    articles = utils.fetch_articles(
-        sorted({row["doi"] for row in rows}), open_alex_tokens_file, cache_dir, SOURCE_NAME
-    )
-    repos = utils.fetch_repos(
-        sorted({(row["repo_owner"], row["repo_name"]) for row in rows}),
-        github_tokens_file,
-        cache_dir,
-        SOURCE_NAME,
-    )
-
-    armm_inputs: dict[PairKey, Any] = {}
-    enriched: dict[PairKey, dict[str, Any]] = {}
-    errors: dict[PairKey, types.ErrorResult] = {}
-    for row in rows:
-        key = (row["doi"], row["repo_identifier"])
-        article_result = articles[row["doi"]]
-        repo_result = repos[row["repo_identifier"]]
-        if isinstance(article_result, types.ErrorResult):
-            errors[key] = article_result
-            continue
-        if isinstance(repo_result, types.ErrorResult):
-            errors[key] = repo_result
-            continue
-        built = utils.build_model_inputs(key, article_result, repo_result, SOURCE_NAME)
-        if isinstance(built, types.ErrorResult):
-            errors[key] = built
-        else:
-            armm_inputs[key] = built.armm
-            enriched[key] = built.fields
-    print(f"Enriched ok: {len(enriched)}; enrichment errors: {len(errors)}")
-    return armm_inputs, enriched, errors
-
-
-def build_armm_texts(armm_inputs: dict[PairKey, Any]) -> pl.DataFrame:
-    """Format each pair's ARMM input string exactly as sci-soft-models does."""
-    return pl.DataFrame(
-        [
-            {"doi": doi, "repo_identifier": repo, "text": utils.armm_input_text(pair)}
-            for (doi, repo), pair in armm_inputs.items()
-        ],
-        schema={"doi": pl.String, "repo_identifier": pl.String, "text": pl.String},
-    )
-
-
-def score_texts(texts: pl.DataFrame) -> pl.DataFrame:
-    """Score the ARMM input strings; return each pair's raw label and score."""
-    results = utils.score_armm_texts(texts["text"].to_list())
-    return texts.select("doi", "repo_identifier").with_columns(
-        pl.Series("armm_raw_label", [label for label, _ in results]),
-        pl.Series("armm_raw_score", [score for _, score in results]),
-    )
-
-
-def scores_from_table(scored_texts: pl.DataFrame) -> dict[PairKey, dict[str, Any]]:
-    """Turn pipeline outputs into ARMM results; only matches carry a confidence."""
-    from sci_soft_models import binary_article_repo_em
-
-    details = binary_article_repo_em.get_model_details("optimized")
-    return {
-        (row["doi"], row["repo_identifier"]): utils.armm_result(
-            row["armm_raw_label"], row["armm_raw_score"], details.name, details.version
-        )
-        for row in scored_texts.to_dicts()
-    }
-
-
-def assemble(
-    pairs: pl.DataFrame,
-    enriched: dict[PairKey, dict[str, Any]],
-    errors: dict[PairKey, types.ErrorResult],
-    scores: dict[PairKey, dict[str, Any]],
-) -> pl.DataFrame:
-    """One output row per pair with enrichment fields, ARMM result and the 0.9994 flag."""
-    rows: list[dict[str, Any]] = []
-    for row in pairs.to_dicts():
-        key = (row["doi"], row["repo_identifier"])
-        error = errors.get(key)
-        armm = scores.get(key)
-        confidence = armm["confidence"] if armm else None
-        rows.append(
-            {
-                **row,
-                "enrichment_ok": key in enriched,
-                "error_step": error.step if error else None,
-                **enriched.get(key, {}),
-                "armm_label": armm["label"] if armm else None,
-                "armm_confidence": confidence,
-                "armm_model_name": armm["model_name"] if armm else None,
-                "armm_model_version": armm["model_version"] if armm else None,
-                "pass_09994": confidence is not None and confidence >= utils.ARMM_THRESHOLD,
-            }
-        )
-    return pl.DataFrame(rows, infer_schema_length=None)
+# Step 6: enrichment and ARMM scoring are in utils (enrich_pairs, score_armm, add_armm_columns)
 
 
 ###############################################################################
+# Step 7: the dataset
 
 
 def get_dataset(
-    scored_pairs_path: str = "outputs/eartharxiv-github-pairs-scored.parquet",
+    scored_pairs_path: str = (
+        "../rs-graph-eartharxiv/outputs/eartharxiv-github-pairs-scored.parquet"
+    ),
     **kwargs: Any,
 ) -> types.SuccessAndErroredResultsLists[types.BasicRepositoryDocumentPair]:
     """Return every scored pair the ARMM matches at confidence >= 0.9994."""
-    scored = pl.read_parquet(scored_pairs_path)
+    scored = utils.drop_pairs_already_in_rs_graph(
+        utils.add_primary_and_alternate_dois(pl.read_parquet(scored_pairs_path))
+    )
     pairs = [
         types.BasicRepositoryDocumentPair(
             source=SOURCE_NAME,
             repo_url=row["repo_url"],
-            paper_doi=row["doi"],
+            paper_doi=row["primary_doi"],
             paper_extra_data={
+                "alternate_doi": row["alternate_doi"],
                 "armm_confidence": row["armm_confidence"],
                 "armm_model_name": row["armm_model_name"],
                 "armm_model_version": row["armm_model_version"],
@@ -614,8 +503,7 @@ def get_dataset(
             },
         )
         for row in scored.filter(
-            (pl.col("armm_label") == "match")
-            & (pl.col("armm_confidence") >= utils.ARMM_THRESHOLD)
+            pl.col("pass_09994") & (pl.col("armm_label") == "match")
         ).to_dicts()
     ]
     print(f"Total matched at >= {utils.ARMM_THRESHOLD}: {len(pairs)}")

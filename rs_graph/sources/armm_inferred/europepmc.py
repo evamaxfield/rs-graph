@@ -2,8 +2,8 @@
 
 PMCID articles are the pmc source; this covers preprints only Europe PMC holds (SRC:PPR).
 Steps: list the full-text preprints, scan them for GitHub links by section, group links into
-(DOI, repository) pairs, drop pairs RS-Graph already has, enrich through OpenAlex and GitHub,
-score with the ARMM, and write Eva's annotation sheet.
+(DOI, repository) pairs, drop pairs RS-Graph already has (by preprint or published DOI),
+enrich through OpenAlex and GitHub, score with the ARMM, and write Eva's annotation sheet.
 Outputs and run scripts live in research/rs-graph-europepmc/.
 """
 
@@ -13,7 +13,7 @@ import gzip
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import polars as pl
 import requests
@@ -22,21 +22,18 @@ from tqdm import tqdm
 from ... import types
 from . import annotation_sheet, jats, utils
 
-if TYPE_CHECKING:
-    from sci_soft_models import binary_article_repo_em
-
 ###############################################################################
 
+# Stays "europepmc-github": it labels rows in the RS-Graph database and the saved files
 SOURCE_NAME = "europepmc-github"
 DEFAULT_SAMPLE_SIZE = 1000
-DEFAULT_SEED = 20261222
+DEFAULT_SEED = utils.DEFAULT_SEED
 REST_BASE_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 PREPRINT_QUERY = "SRC:PPR AND HAS_FT:Y"
 GITHUB_QUERY = f"{PREPRINT_QUERY} AND github*"
 SEARCH_PAGE_SIZE = 1000
 FETCH_WORKERS = 16
 
-PairKey = utils.PairKey
 
 PREPRINTS_SCHEMA: dict[str, Any] = {
     "ppr_id": pl.String,
@@ -65,7 +62,7 @@ HITS_SCHEMA: dict[str, Any] = {"ppr_id": pl.String, **jats.HITS_SCHEMA}
 
 
 def _search(query: str, cursor: str, result_type: str = "core") -> dict[str, Any]:
-    response = utils.get(
+    response = utils.http_get(
         f"{REST_BASE_URL}/search",
         {
             "query": query,
@@ -135,7 +132,7 @@ def fetch_fulltext_xml(ppr_id: str, cache_dir: Path) -> bytes | None:
         return gzip.decompress(xml_path.read_bytes())
     if missing_path.exists():
         return None
-    response = utils.get(f"{REST_BASE_URL}/{ppr_id}/fullTextXML")
+    response = utils.http_get(f"{REST_BASE_URL}/{ppr_id}/fullTextXML")
     if response is None or not response.content.strip():
         missing_path.touch()
         return None
@@ -283,10 +280,6 @@ def build_pairs(articles_df: pl.DataFrame, hits_df: pl.DataFrame) -> pl.DataFram
             pl.col("section").unique().sort().alias("sections"),
             pl.len().alias("n_mentions"),
             pl.col("context").alias("contexts"),
-            pl.col("section")
-            .is_in(list(jats.AVAILABILITY_SECTIONS))
-            .any()
-            .alias("in_availability_statement"),
         )
         .with_columns(("https://github.com/" + pl.col("repo_identifier")).alias("repo_url"))
     )
@@ -298,7 +291,7 @@ def sample_articles(
     sample_size: int = DEFAULT_SAMPLE_SIZE,
     seed: int = DEFAULT_SEED,
 ) -> tuple[pl.DataFrame, dict[str, int]]:
-    """Sample articles with a parsed repo and return one row per new (doi, repo) pair."""
+    """Sample articles with a parsed repo and return one row per (doi, repo) pair."""
     ok_ids = hits_df.filter(pl.col("parse_status") == "ok")["ppr_id"].unique()
     eligible = articles_df.filter(
         pl.col("fetch_ok") & pl.col("ppr_id").is_in(ok_ids.implode())
@@ -309,15 +302,13 @@ def sample_articles(
 
     pairs = build_pairs(sampled, hits_df)
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
-    kept = utils.drop_pairs_already_in_rs_graph(pairs)
     stats = {
         "eligible_articles": len(eligible),
         "sampled_articles": len(sampled),
         "articles_no_doi": no_doi,
         "candidate_pairs": len(pairs),
-        "dropped_existing": len(pairs) - len(kept),
     }
-    return kept, stats
+    return pairs, stats
 
 
 def published_versions(version_ids: list[str]) -> pl.DataFrame:
@@ -328,7 +319,7 @@ def published_versions(version_ids: list[str]) -> pl.DataFrame:
         query = " OR ".join(
             f"(SRC:{v.split(':')[0]} AND EXT_ID:{v.split(':')[1]})" for v in batch
         )
-        response = utils.get(
+        response = utils.http_get(
             f"{REST_BASE_URL}/search",
             {"query": query, "format": "json", "pageSize": 1000, "resultType": "lite"},
         )
@@ -351,8 +342,10 @@ def published_versions(version_ids: list[str]) -> pl.DataFrame:
     return pl.DataFrame(rows, schema=schema).unique("published_version_id")
 
 
-def add_primary_doi(pairs: pl.DataFrame, preprints: pl.DataFrame) -> pl.DataFrame:
-    """Add primary_doi (published DOI when known, else preprint DOI) and alternate_doi."""
+def add_primary_and_alternate_dois(
+    pairs: pl.DataFrame, preprints: pl.DataFrame
+) -> pl.DataFrame:
+    """Look up each preprint's published version, then add primary_doi and alternate_doi."""
     if "published_doi" not in pairs.columns:
         pairs = pairs.join(
             preprints.select("ppr_id", "published_version_ids"), on="ppr_id", how="left"
@@ -363,103 +356,61 @@ def add_primary_doi(pairs: pl.DataFrame, preprints: pl.DataFrame) -> pl.DataFram
         pairs = pairs.drop("published_version_ids").join(
             published_versions(ids), on="published_version_id", how="left"
         )
-    has_published = pl.col("published_doi").is_not_null()
-    return pairs.with_columns(
-        pl.coalesce("published_doi", "doi").alias("primary_doi"),
-        pl.when(has_published).then(pl.col("doi")).alias("alternate_doi"),
-    )
+    return utils.add_primary_and_alternate_dois(pairs)
 
 
 ###############################################################################
-# Step 5: enrich and score (ARMM only; no author-developer matching)
+# Step 5: enrich through OpenAlex and GitHub, then score with the ARMM
 
 
-def score_armm(
-    armm_inputs: dict[PairKey, binary_article_repo_em.InferenceReadyArticleRepositoryPair],
-    hf_cache_dir: str | None = None,
-) -> dict[PairKey, dict[str, Any]]:
-    """Score pairs with the ARMM in batches; pairs the model does not return are no-match."""
-    model = binary_article_repo_em.load_binary_article_repository_em_model(
-        model_choice="optimized", cache_dir=hf_cache_dir
+def run_sample(
+    preprints: pl.DataFrame,
+    sample_size: int = DEFAULT_SAMPLE_SIZE,
+    scan_size: int | None = None,
+    seed: int = DEFAULT_SEED,
+    github_tokens_file: str = ".github-tokens.yml",
+    open_alex_tokens_file: str = ".open-alex-tokens.yml",
+    cache_dir: str | None = None,
+) -> tuple[pl.DataFrame, list[types.ErrorResult]]:
+    """Scan, sample, dedup, enrich and score; return the scored pairs and the errors."""
+    cache_path = Path(cache_dir) if cache_dir else Path("cache")
+    articles_df, hits_df = scan(preprints, cache_path, scan_size, seed)
+    pairs, _ = sample_articles(articles_df, hits_df, sample_size, seed)
+    new_pairs = utils.drop_pairs_already_in_rs_graph(
+        add_primary_and_alternate_dois(pairs, preprints)
     )
-    matched = utils.match_armm_batches(armm_inputs, model, progress=True)
-    return utils.armm_results_for_keys(list(armm_inputs.keys()), matched)
-
-
-def enrich_pairs(
-    pairs: pl.DataFrame,
-    github_tokens_file: str,
-    open_alex_tokens_file: str,
-    cache_dir: Path,
-) -> tuple[
-    list[dict[str, Any]],
-    dict[PairKey, binary_article_repo_em.InferenceReadyArticleRepositoryPair],
-    dict[PairKey, dict[str, Any]],
-    dict[PairKey, types.ErrorResult],
-]:
-    """Fetch OpenAlex and GitHub data and build ARMM inputs for every pair."""
-    pair_rows = pairs.to_dicts()
-    articles = utils.fetch_articles(
-        sorted({row["doi"] for row in pair_rows}), open_alex_tokens_file, cache_dir, SOURCE_NAME
+    enrichment = utils.enrich_pairs(
+        new_pairs, SOURCE_NAME, github_tokens_file, open_alex_tokens_file, cache_path
     )
-    repos = utils.fetch_repos(
-        sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
-        github_tokens_file,
-        cache_dir,
-        SOURCE_NAME,
-    )
-    errors: dict[PairKey, types.ErrorResult] = {}
-    armm_inputs: dict[PairKey, binary_article_repo_em.InferenceReadyArticleRepositoryPair] = {}
-    enriched: dict[PairKey, dict[str, Any]] = {}
-    for row in pair_rows:
-        key = (row["doi"], row["repo_identifier"])
-        article_result = articles[row["doi"]]
-        repo_result = repos[row["repo_identifier"]]
-        if isinstance(article_result, types.ErrorResult):
-            errors[key] = article_result
-        elif isinstance(repo_result, types.ErrorResult):
-            errors[key] = repo_result
-        else:
-            built = utils.build_model_inputs(key, article_result, repo_result, SOURCE_NAME)
-            if isinstance(built, types.ErrorResult):
-                errors[key] = built
-            else:
-                armm_inputs[key] = built.armm
-                enriched[key] = built.fields
-    print(f"Enriched ok: {len(enriched)}; enrichment errors: {len(errors)}")
-    return pair_rows, armm_inputs, enriched, errors
+    texts = {key: utils.armm_input_text(p) for key, p in enrichment.armm_inputs.items()}
+    return utils.add_armm_columns(enrichment.table, utils.score_armm(texts)), enrichment.errors
 
 
-def assemble(
-    pair_rows: list[dict[str, Any]],
-    enriched: dict[PairKey, dict[str, Any]],
-    errors: dict[PairKey, types.ErrorResult],
-    scores: dict[PairKey, dict[str, Any]],
+###############################################################################
+# Step 6: the annotation sheet
+
+
+def make_annotation_sheet(
+    scored_path: str = "../rs-graph-europepmc/outputs/sample-pairs-scored.parquet",
+    hits_path: str = "../rs-graph-europepmc/outputs/github-hits-all.parquet",
+    review_dir: str = "../rs-graph-europepmc/review",
 ) -> pl.DataFrame:
-    """Join pairs, enrichment fields and ARMM scores into one table."""
-    rows: list[dict[str, Any]] = []
-    for row in pair_rows:
-        key = (row["doi"], row["repo_identifier"])
-        error = errors.get(key)
-        armm = scores.get(key)
-        confidence = armm["confidence"] if armm else None
-        rows.append(
-            {
-                **row,
-                "enrichment_ok": key in enriched,
-                "error_step": error.step if error else None,
-                **enriched.get(key, {}),
-                "armm_label": armm["label"] if armm else None,
-                "armm_confidence": confidence,
-                "armm_model_name": armm["model_name"] if armm else None,
-                "armm_model_version": armm["model_version"] if armm else None,
-                "pass_09994": confidence is not None and confidence >= utils.ARMM_THRESHOLD,
-            }
-        )
-    return pl.DataFrame(rows, infer_schema_length=None)
+    """Write Eva's link-location sheet for matched pairs; return taken and pool counts."""
+    matched = pl.read_parquet(scored_path).filter(
+        pl.col("enrichment_ok") & (pl.col("armm_label") == "match")
+    )
+    pairs = utils.drop_pairs_already_in_rs_graph(
+        utils.add_primary_and_alternate_dois(matched)
+    ).with_columns(
+        pl.col("ppr_id").alias("article_id"),
+        ("https://europepmc.org/article/PPR/" + pl.col("ppr_id")).alias("article_url"),
+    )
+    hits = pl.read_parquet(hits_path).rename({"ppr_id": "article_id"})
+    return annotation_sheet.write_annotation_sheet(pairs, hits, "europepmc", Path(review_dir))
 
 
 ###############################################################################
+# Step 7: the dataset
 
 
 def get_dataset(
@@ -470,22 +421,18 @@ def get_dataset(
     github_tokens_file: str = ".github-tokens.yml",
     open_alex_tokens_file: str = ".open-alex-tokens.yml",
     cache_dir: str | None = None,
-    hf_cache_dir: str | None = None,
     **kwargs: Any,
 ) -> types.SuccessAndErroredResultsLists[types.BasicRepositoryDocumentPair]:
     """Return every sampled pair the ARMM matches at confidence >= 0.9994."""
-    cache_path = Path(cache_dir) if cache_dir else Path("cache")
-    preprints = list_fulltext_preprints(Path(preprints_cache_path))
-    articles_df, hits_df = scan(preprints, cache_path, scan_size, seed)
-    pairs, _ = sample_articles(articles_df, hits_df, sample_size, seed)
-    pair_rows, armm_inputs, enriched, errors = enrich_pairs(
-        pairs, github_tokens_file, open_alex_tokens_file, cache_path
+    scored, errors = run_sample(
+        list_fulltext_preprints(Path(preprints_cache_path)),
+        sample_size,
+        scan_size,
+        seed,
+        github_tokens_file,
+        open_alex_tokens_file,
+        cache_dir,
     )
-    scores = score_armm(armm_inputs, hf_cache_dir) if armm_inputs else {}
-    scored = add_primary_doi(assemble(pair_rows, enriched, errors, scores), preprints)
-    # Dedup again on the published DOI, which is only known now
-    scored = utils.drop_pairs_already_in_rs_graph(scored, ("doi", "published_doi"))
-
     successes = [
         types.BasicRepositoryDocumentPair(
             source=SOURCE_NAME,
@@ -501,43 +448,9 @@ def get_dataset(
                 "europepmc_ppr_id": row["ppr_id"],
             },
         )
-        for row in scored.filter(
-            (pl.col("armm_label") == "match")
-            & (pl.col("armm_confidence") >= utils.ARMM_THRESHOLD)
-        ).to_dicts()
+        for row in scored.filter(pl.col("pass_09994")).to_dicts()
     ]
     print(f"Total matched at >= {utils.ARMM_THRESHOLD}: {len(successes)}")
     return types.SuccessAndErroredResultsLists(
-        successful_results=successes,
-        errored_results=list(errors.values()),
-    )
-
-
-###############################################################################
-# Step 6: the annotation sheet
-
-
-def make_annotation_sheet(
-    scored_path: str = "../rs-graph-europepmc/outputs/sample-pairs-scored.parquet",
-    hits_path: str = "../rs-graph-europepmc/outputs/github-hits-all.parquet",
-    review_dir: str = "../rs-graph-europepmc/review",
-) -> pl.DataFrame:
-    """Write Eva's link-location sheet for matched pairs; return taken and pool counts."""
-    has_published_doi = pl.col("published_doi").is_not_null()
-    pairs = (
-        pl.read_parquet(scored_path)
-        .filter(
-            (pl.col("armm_label") == "match")
-            & ~pl.col("published_pair_in_rs_graph").fill_null(False)
-        )
-        .with_columns(
-            pl.col("ppr_id").alias("article_id"),
-            pl.coalesce("published_doi", "doi").alias("primary_doi"),
-            pl.when(has_published_doi).then(pl.col("doi")).alias("alternate_doi"),
-            ("https://europepmc.org/article/PPR/" + pl.col("ppr_id")).alias("article_url"),
-        )
-    )
-    hits = pl.read_parquet(hits_path).rename({"ppr_id": "article_id"})
-    return annotation_sheet.write_annotation_sheet(
-        pairs, hits, "europepmc", Path(review_dir), jats.AVAILABILITY_SECTIONS
+        successful_results=successes, errored_results=errors
     )

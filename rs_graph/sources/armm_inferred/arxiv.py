@@ -28,17 +28,16 @@ from . import annotation_sheet, utils
 
 ###############################################################################
 
+# Stays "arxiv-github": it labels rows in the RS-Graph database and the saved files
 SOURCE_NAME = "arxiv-github"
 DEFAULT_SAMPLE_SIZE = 1000
-DEFAULT_SEED = 20261222
+DEFAULT_SEED = utils.DEFAULT_SEED
 DEFAULT_N_TARS = 200
 ARXIV_BUCKET = "arxiv"
 ARXIV_REGION = "us-east-1"
-CONTEXT_CHARS = 200
 MAX_BRACE_SPAN = 20000
 MAX_MEMBER_BYTES = 200_000_000
 TEXT_SUFFIXES = (".tex", ".ltx", ".latex", ".bbl")
-AVAILABILITY_SECTIONS = ("code_availability", "data_availability")
 
 PairKey = utils.PairKey
 Span = tuple[int, int]
@@ -253,6 +252,16 @@ def _clean_latex(raw: str) -> str:
     return text
 
 
+def section_with_availability_sentence(section: str, context: str) -> str:
+    """Call a link an availability link when its sentence says code or data is available."""
+    in_text = (
+        section not in annotation_sheet.AVAILABILITY_SECTIONS and section != "reference_list"
+    )
+    if in_text and AVAILABILITY_SENTENCE_PATTERN.search(context):
+        return "code_availability"
+    return section
+
+
 def extract_github_links(name: str, raw: str) -> list[dict[str, str]]:
     """Find GitHub URLs in one LaTeX or .bbl file, with the section each sits in."""
     if "github" not in raw.lower():
@@ -278,15 +287,17 @@ def extract_github_links(name: str, raw: str) -> list[dict[str, str]]:
             section, title = _classify(
                 match.start(), spans, titles, document_start, appendix_start
             )
+        start = max(0, match.start() - utils.CONTEXT_CHARS // 2)
+        context = " ".join(text[start : start + utils.CONTEXT_CHARS].split())
+        section = section_with_availability_sentence(section, context)
         if (url, section) in hits:
             continue
-        start = max(0, match.start() - CONTEXT_CHARS // 2)
         hits[(url, section)] = {
             "file": name,
             "url": url,
             "section": section,
             "section_title": title,
-            "context": " ".join(text[start : start + CONTEXT_CHARS].split()),
+            "context": context,
         }
     return list(hits.values())
 
@@ -501,11 +512,15 @@ def sample_papers(
         )
         .with_columns(("https://github.com/" + pl.col("repo_identifier")).alias("repo_url"))
     )
-    pairs = flag_availability(pairs)
     pairs = flag_pwc(pairs)
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
 
-    kept = utils.drop_pairs_already_in_rs_graph(pairs)
+    # Journal DOIs come later, so only the arXiv DOI is checked here
+    kept = utils.drop_pairs_already_in_rs_graph(
+        utils.add_primary_and_alternate_dois(
+            pairs.with_columns(pl.lit(None, pl.String).alias("published_doi"))
+        )
+    )
     stats = {
         "eligible_papers": len(eligible),
         "sampled_papers": len(sampled),
@@ -513,24 +528,6 @@ def sample_papers(
         "dropped_existing": len(pairs) - len(kept),
     }
     return kept, stats
-
-
-def _availability_sentence(contexts: Any) -> bool:
-    if contexts is None:
-        return False
-    return any(AVAILABILITY_SENTENCE_PATTERN.search(c) for c in contexts if c)
-
-
-def flag_availability(pairs: pl.DataFrame) -> pl.DataFrame:
-    """Flag links in an availability section or a sentence like "code is available at"."""
-    return pairs.with_columns(
-        (
-            pl.col("sections")
-            .list.eval(pl.element().is_in(list(AVAILABILITY_SECTIONS)))
-            .list.any()
-            | pl.col("contexts").map_elements(_availability_sentence, return_dtype=pl.Boolean)
-        ).alias("in_availability_statement")
-    )
 
 
 def flag_pwc(pairs: pl.DataFrame) -> pl.DataFrame:
@@ -570,90 +567,7 @@ def flag_pwc(pairs: pl.DataFrame) -> pl.DataFrame:
 
 
 ###############################################################################
-# Step 5: enrich and score with the ARMM only (no author-developer matching)
-
-
-def enrich(
-    pairs: pl.DataFrame,
-    github_tokens_file: str,
-    open_alex_tokens_file: str,
-    cache_dir: str,
-) -> tuple[pl.DataFrame, dict[PairKey, Any], list[types.ErrorResult]]:
-    """Fetch OpenAlex and GitHub data; return the table, ARMM inputs and errors."""
-    cache_path = Path(cache_dir)
-    rows = pairs.to_dicts()
-    articles = utils.fetch_articles(
-        sorted({row["doi"] for row in rows}), open_alex_tokens_file, cache_path, SOURCE_NAME
-    )
-    repos = utils.fetch_repos(
-        sorted({(row["repo_owner"], row["repo_name"]) for row in rows}),
-        github_tokens_file,
-        cache_path,
-        SOURCE_NAME,
-    )
-    errors: dict[PairKey, types.ErrorResult] = {}
-    armm_inputs: dict[PairKey, Any] = {}
-    out_rows: list[dict[str, Any]] = []
-    for row in rows:
-        key = (row["doi"], row["repo_identifier"])
-        article_result = articles[row["doi"]]
-        repo_result = repos[row["repo_identifier"]]
-        out: dict[str, Any] = {**row}
-        if isinstance(article_result, types.ErrorResult):
-            errors[key] = article_result
-        elif isinstance(repo_result, types.ErrorResult):
-            errors[key] = repo_result
-        else:
-            built = utils.build_model_inputs(
-                key, article_result, repo_result, SOURCE_NAME, arxiv_id=row["arxiv_id"]
-            )
-            if isinstance(built, types.ErrorResult):
-                errors[key] = built
-            else:
-                armm_inputs[key] = built.armm
-                out.update(built.fields)
-        error = errors.get(key)
-        out["enrichment_ok"] = key in armm_inputs
-        out["error_step"] = error.step if error else None
-        out_rows.append(out)
-    print(f"Enriched ok: {len(armm_inputs)}; enrichment errors: {len(errors)}")
-    return pl.DataFrame(out_rows, infer_schema_length=None), armm_inputs, list(errors.values())
-
-
-def score_armm(armm_inputs: dict[PairKey, Any]) -> dict[PairKey, dict[str, Any]]:
-    """Run the ARMM in batches on the local device and map results back by identity."""
-    from ...enrichment import entity_matching
-
-    model = entity_matching._get_article_repo_model()
-    results = utils.armm_results_for_keys(
-        list(armm_inputs), utils.match_armm_batches(armm_inputs, model)
-    )
-    return {
-        key: {f"armm_{name}": value for name, value in result.items()}
-        for key, result in results.items()
-    }
-
-
-def add_scores(enriched: pl.DataFrame, scores: dict[PairKey, dict[str, Any]]) -> pl.DataFrame:
-    """Add the ARMM label, confidence, model and pass flag to each enriched pair."""
-    rows = []
-    for row in enriched.to_dicts():
-        score = scores.get((row["doi"], row["repo_identifier"]), {})
-        confidence = score.get("armm_confidence")
-        rows.append(
-            {
-                **row,
-                "armm_label": score.get("armm_label"),
-                "armm_confidence": confidence,
-                "armm_model_name": score.get("armm_model_name"),
-                "armm_model_version": score.get("armm_model_version"),
-                "pass_09994": confidence is not None and confidence >= utils.ARMM_THRESHOLD,
-            }
-        )
-    return pl.DataFrame(rows, infer_schema_length=None)
-
-
-###############################################################################
+# Step 5: journal DOIs from the arXiv API (enrichment and scoring are in utils)
 
 
 def fetch_published_dois(arxiv_ids: list[str], cache_path: str | None = None) -> pl.DataFrame:
@@ -706,15 +620,9 @@ def fetch_published_dois(arxiv_ids: list[str], cache_path: str | None = None) ->
 
 def add_published_dois(scored: pl.DataFrame, published: pl.DataFrame) -> pl.DataFrame:
     """Make the journal DOI primary where arXiv has one; keep the arXiv DOI as the alternate."""
-    return (
-        scored.drop("published_doi", "journal_ref", strict=False)
-        .join(published, on="arxiv_id", how="left")
-        .with_columns(
-            pl.coalesce("published_doi", "doi").alias("primary_doi"),
-            pl.when(pl.col("published_doi").is_not_null())
-            .then(pl.col("doi"))
-            .otherwise(None)
-            .alias("alternate_doi"),
+    return utils.add_primary_and_alternate_dois(
+        scored.drop("published_doi", "journal_ref", strict=False).join(
+            published, on="arxiv_id", how="left"
         )
     )
 
@@ -725,9 +633,7 @@ def load_scored_pairs_with_journal_dois(
     """Read scored pairs, make the journal DOI primary, and drop pairs RS-Graph already has."""
     scored = pl.read_parquet(scored_pairs_path)
     published = fetch_published_dois(scored["arxiv_id"].unique().to_list(), published_dois_path)
-    return utils.drop_pairs_already_in_rs_graph(
-        add_published_dois(scored, published), ("doi", "published_doi")
-    )
+    return utils.drop_pairs_already_in_rs_graph(add_published_dois(scored, published))
 
 
 ###############################################################################
@@ -741,17 +647,27 @@ def make_annotation_sheet(
     published_dois_path: str | None = "../rs-graph-arxiv/outputs/arxiv-published-dois.parquet",
 ) -> pl.DataFrame:
     """Write Eva's link-location sheet for matched pairs; return taken and pool counts."""
-    pairs = flag_availability(
-        load_scored_pairs_with_journal_dois(scored_pairs_path, published_dois_path)
+    scored = load_scored_pairs_with_journal_dois(scored_pairs_path, published_dois_path)
+    pairs = scored.filter(
+        pl.col("enrichment_ok") & (pl.col("armm_label") == "match")
     ).with_columns(
         pl.col("arxiv_id").alias("article_id"),
         ("https://arxiv.org/abs/" + pl.col("arxiv_id")).alias("article_url"),
     )
-    pairs = pairs.filter(pl.col("armm_label") == "match")
-    hits = pl.read_parquet(hits_path).rename({"arxiv_id": "article_id"})
-    return annotation_sheet.write_annotation_sheet(
-        pairs, hits, "arxiv", Path(review_dir), AVAILABILITY_SECTIONS
+    # Hits saved before the availability-sentence rule get the same relabelling here
+    hits = (
+        pl.read_parquet(hits_path)
+        .rename({"arxiv_id": "article_id"})
+        .with_columns(
+            pl.struct("section", "context")
+            .map_elements(
+                lambda hit: section_with_availability_sentence(hit["section"], hit["context"]),
+                return_dtype=pl.String,
+            )
+            .alias("section")
+        )
     )
+    return annotation_sheet.write_annotation_sheet(pairs, hits, "arxiv", Path(review_dir))
 
 
 ###############################################################################
@@ -759,14 +675,14 @@ def make_annotation_sheet(
 
 
 def get_dataset(
-    scored_pairs_path: str = "outputs/arxiv-github-pairs-scored-new.parquet",
-    published_dois_path: str | None = "outputs/arxiv-published-dois.parquet",
+    scored_pairs_path: str = "../rs-graph-arxiv/outputs/arxiv-github-pairs-scored-new.parquet",
+    published_dois_path: str | None = "../rs-graph-arxiv/outputs/arxiv-published-dois.parquet",
     **kwargs: Any,
 ) -> types.SuccessAndErroredResultsLists[types.BasicRepositoryDocumentPair]:
     """Return every scored pair the ARMM matches at confidence >= 0.9994.
 
-    The journal DOI is the paper DOI when arXiv records one; the arXiv DOI is kept as the
-    alternate in paper_extra_data.
+    The journal DOI is the paper DOI when arXiv records one, and the arXiv DOI is kept as the
+    alternate. The saved parquets name the model columns model_name and model_version.
     """
     scored = load_scored_pairs_with_journal_dois(scored_pairs_path, published_dois_path)
     pairs = [

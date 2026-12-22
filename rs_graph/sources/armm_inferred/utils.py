@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 import functools
+import io
 import itertools
-import os
 import pickle
 import re
 import threading
@@ -40,6 +40,11 @@ ARMM_HF_MODEL = "evamxb/binary-article-repo-em-clf-optimized"
 ADAMM_MATCH_THRESHOLD = 0.97
 ARMM_THRESHOLD = 0.9994
 HTTP_TIMEOUT_SECONDS = 60
+DOI_PREFIX_PATTERN = r"^(https?://(dx\.)?doi\.org/|doi:\s*)"
+# One sampling seed and one context window for every source
+DEFAULT_SEED = 20261222
+CONTEXT_CHARS = 200
+S3_POOL_CONNECTIONS = 10
 
 PairKey = tuple[str, str]
 
@@ -50,8 +55,10 @@ GITHUB_URL_PATTERN = re.compile(
     rf"(?<![A-Za-z0-9@])(?:https?://)?(?:www\.)?{GITHUB_HOST}/[^{URL_STOP_CHARACTERS}]*",
     re.IGNORECASE,
 )
-# Punctuation that belongs to the sentence around a link, not to the link
-TRAILING_PUNCTUATION = ".,;:)]}'\"~\u201d\u2019>"
+# Sentence punctuation after a link; brackets and quotes already end a link
+TRAILING_PUNCTUATION = ".,;:~\u201d\u2019"
+# A line that ends a link with one of these continues the link on the next line
+LINK_CUT_ENDINGS = ("/", "_", "-", "~", "=")
 
 README_FLAG_PATTERNS: dict[str, re.Pattern[str]] = {
     "readme_mentions_unofficial": re.compile(r"\bun-?official\b", re.IGNORECASE),
@@ -78,8 +85,45 @@ def load_rs_graph_table(table: str) -> pl.DataFrame:
     return pl.DataFrame(dataset.data.table)
 
 
-def rs_graph_pairs() -> pl.DataFrame:
-    """Return RS-Graph's lowercased (doi, repo_identifier) pairs, alternate DOIs included."""
+def normalized_doi(doi: pl.Expr) -> pl.Expr:
+    """Lowercase a DOI column and strip any doi.org URL or "doi:" prefix."""
+    return doi.str.strip_chars().str.to_lowercase().str.replace(DOI_PREFIX_PATTERN, "")
+
+
+def add_primary_and_alternate_dois(
+    pairs: pl.DataFrame,
+    preprint_doi: str = "doi",
+    published_doi: str = "published_doi",
+    strip_version: bool = False,
+) -> pl.DataFrame:
+    """Add primary_doi (the published DOI when there is a different one) and alternate_doi.
+
+    The alternate DOI is the preprint DOI; `strip_version` drops its OSF "_vN" suffix.
+    """
+    preprint = pl.col(preprint_doi)
+    if strip_version:
+        preprint = preprint.str.replace(r"_v\d+$", "")
+    has_published = (
+        pl.col(published_doi).is_not_null()
+        & (pl.col(published_doi) != "")
+        & (pl.col(published_doi) != preprint)
+    )
+    return pairs.with_columns(
+        pl.when(has_published)
+        .then(pl.col(published_doi))
+        .otherwise(preprint)
+        .alias("primary_doi"),
+        pl.when(has_published).then(preprint).alias("alternate_doi"),
+    )
+
+
+def drop_pairs_already_in_rs_graph(pairs: pl.DataFrame) -> pl.DataFrame:
+    """Drop pairs whose repository RS-Graph already links to the paper, under any of its DOIs.
+
+    `pairs` needs primary_doi, alternate_doi and repo_identifier columns. A pair is dropped when
+    its primary or alternate DOI matches a document DOI or a document_alternate_doi DOI of an
+    RS-Graph document linked to the same repository.
+    """
     documents = load_rs_graph_table("document").select(pl.col("id").alias("document_id"), "doi")
     alternates = load_rs_graph_table("document_alternate_doi").select("document_id", "doi")
     repositories = load_rs_graph_table("repository").select(
@@ -89,37 +133,22 @@ def rs_graph_pairs() -> pl.DataFrame:
     links = load_rs_graph_table("document_repository_link").select(
         "document_id", "repository_id"
     )
-    return (
+    existing = (
         links.join(pl.concat([documents, alternates]), on="document_id")
         .join(repositories, on="repository_id")
-        .select(pl.col("doi").str.to_lowercase(), "repo_identifier")
+        .select(normalized_doi(pl.col("doi")).alias("_doi"), "repo_identifier")
         .unique()
     )
 
-
-def drop_pairs_already_in_rs_graph(
-    pairs: pl.DataFrame, doi_columns: tuple[str, ...] = ("doi",)
-) -> pl.DataFrame:
-    """Drop pairs RS-Graph has under any DOI column; flag kept pairs sharing a paper or repo."""
-    existing = rs_graph_pairs()
-    print(f"RS-Graph (doi, repo) pairs, alternate DOIs included: {len(existing)}")
-
     kept = pairs
-    for doi_column in doi_columns:
-        kept = kept.join(
-            existing.rename({"doi": doi_column}), on=[doi_column, "repo_identifier"], how="anti"
+    for doi_column in ("primary_doi", "alternate_doi"):
+        kept = (
+            kept.with_columns(normalized_doi(pl.col(doi_column)).alias("_doi"))
+            .join(existing, on=["_doi", "repo_identifier"], how="anti")
+            .drop("_doi")
         )
     print(f"Dropped as already in RS-Graph: {len(pairs) - len(kept)}; remaining: {len(kept)}")
-
-    # A kept pair can still share its paper or its repository with a different RS-Graph pair
-    return kept.with_columns(
-        pl.any_horizontal(
-            pl.col(c).is_in(existing["doi"].implode()) for c in doi_columns
-        ).alias("paper_in_rs_graph"),
-        pl.col("repo_identifier")
-        .is_in(existing["repo_identifier"].implode())
-        .alias("repo_in_rs_graph"),
-    )
+    return kept
 
 
 ###############################################################################
@@ -153,6 +182,7 @@ def fetch_articles(
     cache_dir: Path | None,
     source: str,
 ) -> dict[str, types.OpenAlexResultModels | types.ErrorResult]:
+    """Fetch OpenAlex details per DOI (threaded, cached on disk); failures stay as errors."""
     from ... import types
     from ...bin import pipeline_utils
     from ...enrichment import article
@@ -204,6 +234,7 @@ def fetch_repos(
     cache_dir: Path | None,
     source: str,
 ) -> dict[str, types.GitHubResultModels | types.ErrorResult]:
+    """Fetch GitHub details per (owner, name), keyed by lowercase "owner/name"; as above."""
     from gh_tokens_loader import GitHubTokensCycler
 
     from ... import types
@@ -263,7 +294,7 @@ def fetch_repos(
 
 
 ###############################################################################
-# Model inputs
+# Model inputs and enriched fields
 
 
 def build_armm_input(
@@ -320,129 +351,174 @@ def build_adamm_input(
     return devs, authors
 
 
+def readme_flags(readme: str | None, arxiv_id: str | None = None) -> dict[str, bool | None]:
+    """Flag README phrases (unofficial, official, re-implementation...); None without a README.
+
+    The arXiv ID check is only included when `arxiv_id` is given.
+    """
+    flags = {
+        name: None if readme is None else pattern.search(readme) is not None
+        for name, pattern in README_FLAG_PATTERNS.items()
+    }
+    if arxiv_id is not None:
+        flags["readme_mentions_arxiv_id"] = None if readme is None else arxiv_id in readme
+    return flags
+
+
+def to_date(value: date | datetime | None) -> date | None:
+    """Return the date part of a datetime; dates and None pass through."""
+    return value.date() if isinstance(value, datetime) else value
+
+
+def enriched_fields(
+    article_models: types.OpenAlexResultModels,
+    github_models: types.GitHubResultModels,
+    arxiv_id: str | None = None,
+) -> dict[str, Any]:
+    """Return the article and repository details kept next to each scored pair."""
+    doc = article_models.document_model
+    repo = github_models.repository_model
+    readme = (
+        github_models.repository_readme_model.content
+        if github_models.repository_readme_model
+        else None
+    )
+    contributors = github_models.repository_contributor_details or []
+    created = to_date(repo.creation_datetime)
+    published = to_date(doc.publication_date)
+
+    return {
+        "openalex_title": doc.title,
+        "publication_date": published,
+        "abstract": article_models.document_abstract_model.content,
+        "author_names": [
+            r.researcher_model.name for r in article_models.researcher_details or []
+        ],
+        "repo_description": repo.description,
+        "repo_created": repo.creation_datetime,
+        "repo_last_pushed": repo.last_pushed_datetime,
+        "stars": repo.stargazers_count,
+        "forks": repo.forks_count,
+        "is_fork": repo.is_fork,
+        "commits_count": repo.commits_count,
+        "primary_language": repo.primary_language,
+        "topics": repo.topics.split(";") if repo.topics else [],
+        "readme": readme,
+        "contributor_usernames": [c.developer_account_model.username for c in contributors],
+        "contributor_names": [
+            c.developer_account_model.name
+            for c in contributors
+            if c.developer_account_model.name is not None
+        ],
+        "repo_created_minus_pub_days": (
+            (created - published).days if created and published else None
+        ),
+        **readme_flags(readme, arxiv_id),
+    }
+
+
+###############################################################################
+# Enrich every pair through OpenAlex and GitHub
+
+
+@dataclass(frozen=True)
+class Enrichment:
+    """Enriched pairs: the table (one row per pair), model inputs per pair, and the errors."""
+
+    table: pl.DataFrame
+    armm_inputs: dict[PairKey, binary_article_repo_em.InferenceReadyArticleRepositoryPair]
+    adamm_inputs: dict[PairKey, tuple[list[dev_author_em.DeveloperDetails], list[str]]]
+    errors: list[types.ErrorResult]
+
+
+def enrich_pairs(
+    pairs: pl.DataFrame,
+    source_name: str,
+    github_tokens_file: str,
+    open_alex_tokens_file: str,
+    cache_dir: Path | None,
+    pair_id_column: str = "doi",
+    candidate_dois: Callable[[dict[str, Any]], list[str]] | None = None,
+    with_adamm: bool = False,
+    arxiv_id_column: str | None = None,
+) -> Enrichment:
+    """Fetch OpenAlex and GitHub details for each pair and build the ARMM (and ADAMM) inputs.
+
+    A pair is keyed by (`pair_id_column`, repo_identifier). `candidate_dois` gives the DOIs to
+    try in order for a pair (default: its "doi"); the first OpenAlex can fetch is used.
+    `pairs` needs repo_owner, repo_name and repo_identifier columns.
+    """
+    from ... import types
+
+    rows = pairs.to_dicts()
+    candidates = candidate_dois or (lambda row: [row["doi"]])
+    articles = fetch_articles(
+        sorted({doi for row in rows for doi in candidates(row)}),
+        open_alex_tokens_file,
+        cache_dir,
+        source_name,
+    )
+    repos = fetch_repos(
+        sorted({(row["repo_owner"], row["repo_name"]) for row in rows}),
+        github_tokens_file,
+        cache_dir,
+        source_name,
+    )
+
+    armm_inputs: dict[PairKey, Any] = {}
+    adamm_inputs: dict[PairKey, Any] = {}
+    errors: list[types.ErrorResult] = []
+    table_rows: list[dict[str, Any]] = []
+    for row in rows:
+        key = (row[pair_id_column], row["repo_identifier"])
+        out: dict[str, Any] = {**row, "enrichment_ok": False, "openalex_doi_used": None}
+        tried = [(doi, articles[doi]) for doi in candidates(row)]
+        doi_used, article = next(
+            ((d, a) for d, a in tried if not isinstance(a, types.ErrorResult)), (None, None)
+        )
+        repo = repos[row["repo_identifier"]]
+
+        # The first failure of the pair (article, repository, or building inputs) is its error
+        error: types.ErrorResult | None = None
+        if article is None:
+            error = next((a for _, a in tried if isinstance(a, types.ErrorResult)), None)
+            out["error_step"] = error.step if error else "open-alex-article"
+        elif isinstance(repo, types.ErrorResult):
+            error = repo
+        else:
+            try:
+                armm_inputs[key] = build_armm_input(article, repo)
+                if with_adamm:
+                    adamm_inputs[key] = build_adamm_input(article, repo)
+                arxiv_id = row[arxiv_id_column] if arxiv_id_column else None
+                out.update(enriched_fields(article, repo, arxiv_id))
+                out.update(enrichment_ok=True, openalex_doi_used=doi_used)
+            except Exception as e:
+                armm_inputs.pop(key, None)
+                error = types.ErrorResult(
+                    source=source_name,
+                    step="build-model-inputs",
+                    identifier=f"{key[0]} {key[1]}",
+                    error=str(e),
+                    traceback=traceback.format_exc(),
+                )
+        if error is not None:
+            errors.append(error)
+            out["error_step"] = error.step
+        out.setdefault("error_step", None)
+        table_rows.append(out)
+
+    print(f"Enriched ok: {len(armm_inputs)}; enrichment errors: {len(errors)}")
+    return Enrichment(
+        table=pl.DataFrame(table_rows, infer_schema_length=None),
+        armm_inputs=armm_inputs,
+        adamm_inputs=adamm_inputs,
+        errors=errors,
+    )
+
+
 ###############################################################################
 # Scoring
-
-
-def score_on_worker(
-    armm_inputs: dict[PairKey, binary_article_repo_em.InferenceReadyArticleRepositoryPair],
-    adamm_inputs: dict[PairKey, tuple[list[dev_author_em.DeveloperDetails], list[str]]],
-) -> dict[str, dict[PairKey, dict[str, Any]]]:
-    from sci_soft_models import dev_author_em
-
-    from rs_graph.enrichment import entity_matching
-
-    armm_model = entity_matching._get_article_repo_model()
-    adamm_model = entity_matching._get_dev_author_model()
-
-    keys = list(armm_inputs.keys())
-    matched = match_armm_batches(armm_inputs, armm_model, progress=True)
-
-    armm_out = armm_results_for_keys(keys, matched)
-
-    # Run the ADAMM per pair
-    adamm_out: dict[PairKey, dict[str, Any]] = {}
-    for key, (devs, authors) in tqdm(adamm_inputs.items(), desc="ADAMM pairs"):
-        if not devs or not authors:
-            adamm_out[key] = {"max_confidence": None, "matches": []}
-            continue
-        matches = dev_author_em.match_devs_and_authors(
-            devs=devs,
-            authors=authors,
-            loaded_dev_author_em_model=adamm_model,
-        )
-        adamm_out[key] = {
-            "max_confidence": max((m.confidence for m in matches), default=None),
-            "matches": [(m.author, m.dev.username, m.confidence) for m in matches],
-        }
-
-    return {"armm": armm_out, "adamm": adamm_out}
-
-
-def score_pairs(
-    armm_inputs: dict[PairKey, binary_article_repo_em.InferenceReadyArticleRepositoryPair],
-    adamm_inputs: dict[PairKey, tuple[list[dev_author_em.DeveloperDetails], list[str]]],
-    use_coiled: bool,
-    coiled_region: str = "us-west-2",
-) -> dict[str, dict[PairKey, dict[str, Any]]]:
-    """Score all pairs with the ARMM and ADAMM, on one Coiled GPU worker or in-process."""
-    if not use_coiled:
-        return score_on_worker(armm_inputs, adamm_inputs)
-
-    import coiled
-
-    environ = {"HF_TOKEN": os.environ["HF_TOKEN"]} if os.environ.get("HF_TOKEN") else None
-    remote_score = coiled.function(
-        vm_type="g4dn.xlarge",
-        n_workers=1,
-        spot_policy="spot_with_fallback",
-        idle_timeout="30 minutes",
-        keepalive="2m",
-        region=coiled_region,
-        environ=environ,
-        name="armm-inferred-scoring",
-    )(score_on_worker)
-
-    start = time.perf_counter()
-    try:
-        results = remote_score(armm_inputs, adamm_inputs)
-    finally:
-        print(f"Remote scoring wall clock: {time.perf_counter() - start:.1f}s")
-        # Stop the cluster now instead of waiting for the idle timeout
-        remote_score.cluster.close()
-    return results
-
-
-###############################################################################
-# Batched ARMM matching and result shapes
-
-
-def match_armm_batches(
-    armm_inputs: dict[PairKey, binary_article_repo_em.InferenceReadyArticleRepositoryPair],
-    model: Any,
-    progress: bool = False,
-) -> dict[PairKey, dict[str, Any]]:
-    """Run the loaded ARMM in batches; return confidence and model info for matches only."""
-    from sci_soft_models import binary_article_repo_em
-
-    keys = list(armm_inputs.keys())
-    matched: dict[PairKey, dict[str, Any]] = {}
-    starts = range(0, len(keys), ARMM_BATCH_SIZE)
-    for start in tqdm(starts, desc="ARMM batches") if progress else starts:
-        batch_keys = keys[start : start + ARMM_BATCH_SIZE]
-        id_to_key = {id(armm_inputs[k].article_details): k for k in batch_keys}
-        results = binary_article_repo_em.match_articles_and_repositories(
-            inference_ready_article_repository_pairs=[armm_inputs[k] for k in batch_keys],
-            model_choice="optimized",
-            loaded_binary_article_repo_em_model=model,
-            skip_pairs_with_missing_or_short_readme=False,
-        )
-        for result in results:
-            matched[id_to_key[id(result.article_details)]] = {
-                "confidence": result.confidence,
-                "model_name": result.model_name,
-                "model_version": result.model_version,
-            }
-    return matched
-
-
-def armm_results_for_keys(
-    keys: list[PairKey], matched: dict[PairKey, dict[str, Any]]
-) -> dict[PairKey, dict[str, Any]]:
-    """Return an ARMM result per key; keys the model did not return are no-match."""
-    from sci_soft_models import binary_article_repo_em
-
-    details = binary_article_repo_em.get_model_details("optimized")
-    out: dict[PairKey, dict[str, Any]] = {}
-    for key in keys:
-        hit = matched.get(key)
-        out[key] = armm_result(
-            "match" if hit else "no-match",
-            hit["confidence"] if hit else None,
-            hit["model_name"] if hit else details.name,
-            hit["model_version"] if hit else details.version,
-        )
-    return out
 
 
 def armm_input_text(pair: binary_article_repo_em.InferenceReadyArticleRepositoryPair) -> str:
@@ -456,21 +532,11 @@ def armm_input_text(pair: binary_article_repo_em.InferenceReadyArticleRepository
     )
 
 
-def armm_result(
-    label: str, score: float | None, model_name: str, model_version: str
-) -> dict[str, Any]:
-    """Return one ARMM result row; only a "match" carries a confidence."""
-    is_match = label == "match"
-    return {
-        "label": "match" if is_match else "no-match",
-        "confidence": score if is_match else None,
-        "model_name": model_name,
-        "model_version": model_version,
-    }
+def score_armm(texts: dict[PairKey, str]) -> dict[PairKey, tuple[str, float]]:
+    """Run the ARMM's Hugging Face pipeline over prepared input texts; return (label, score).
 
-
-def score_armm_texts(texts: list[str]) -> list[tuple[str, float]]:
-    """Run the ARMM's Hugging Face pipeline over prepared input texts; return (label, score)."""
+    Needs only torch and transformers, so it runs offline on a machine with the model cached.
+    """
     import torch
     from transformers import pipeline
 
@@ -480,69 +546,109 @@ def score_armm_texts(texts: list[str]) -> list[tuple[str, float]]:
         trust_remote_code=True,
         device=0 if torch.cuda.is_available() else -1,
     )
-    results: list[tuple[str, float]] = []
-    for start in tqdm(range(0, len(texts), ARMM_BATCH_SIZE), desc="ARMM batches"):
-        batch = classifier(texts[start : start + ARMM_BATCH_SIZE])
-        results.extend((r["label"], float(r["score"])) for r in batch)
-    return results
+    keys = list(texts)
+    scores: dict[PairKey, tuple[str, float]] = {}
+    for start in tqdm(range(0, len(keys), ARMM_BATCH_SIZE), desc="ARMM batches"):
+        batch_keys = keys[start : start + ARMM_BATCH_SIZE]
+        results = classifier([texts[key] for key in batch_keys])
+        for key, result in zip(batch_keys, results, strict=True):
+            scores[key] = (result["label"], float(result["score"]))
+    return scores
 
 
-###############################################################################
-# Model inputs for one pair
-
-
-@dataclass(frozen=True)
-class ModelInputs:
-    """ARMM input, enriched fields, and optionally the ADAMM input and ARMM text of one pair."""
-
-    armm: binary_article_repo_em.InferenceReadyArticleRepositoryPair
-    fields: dict[str, Any]
-    adamm: tuple[list[dev_author_em.DeveloperDetails], list[str]] | None
-    text: str | None
-
-
-def build_model_inputs(
-    key: PairKey,
-    article: types.OpenAlexResultModels,
-    repo: types.GitHubResultModels,
-    source_name: str,
-    arxiv_id: str | None = None,
-    with_adamm: bool = False,
-    with_text: bool = False,
-) -> ModelInputs | types.ErrorResult:
-    """Build every model input for one pair; any exception becomes a build-model-inputs error.
-
-    With `arxiv_id` None the `readme_mentions_arxiv_id` flag is dropped from the fields.
-    """
-    from ... import types
-
-    try:
-        armm = build_armm_input(article, repo)
-        adamm = build_adamm_input(article, repo) if with_adamm else None
-        text = armm_input_text(armm) if with_text else None
-        fields = enriched_fields({"arxiv_id": arxiv_id or ""}, article, repo)
-        if arxiv_id is None:
-            fields.pop("readme_mentions_arxiv_id", None)
-    except Exception as e:
-        return types.ErrorResult(
-            source=source_name,
-            step="build-model-inputs",
-            identifier=f"{key[0]} {key[1]}",
-            error=str(e),
-            traceback=traceback.format_exc(),
+def add_column_by_pair(
+    pairs: pl.DataFrame,
+    name: str,
+    values: dict[PairKey, Any],
+    dtype: pl.DataType | type[pl.DataType],
+    pair_id_column: str = "doi",
+) -> pl.DataFrame:
+    """Add a column holding `values[(pair_id_column, repo_identifier)]`, null where missing."""
+    return pairs.with_columns(
+        pl.struct(pair_id_column, "repo_identifier")
+        .map_elements(
+            lambda pair: values.get((pair[pair_id_column], pair["repo_identifier"])),
+            return_dtype=dtype,
         )
-    return ModelInputs(armm=armm, fields=fields, adamm=adamm, text=text)
+        .alias(name)
+    )
+
+
+def add_armm_columns(
+    pairs: pl.DataFrame,
+    scores: dict[PairKey, tuple[str, float]],
+    pair_id_column: str = "doi",
+) -> pl.DataFrame:
+    """Add armm_label, armm_confidence, model name and version, and the pass_09994 flag.
+
+    `scores` is keyed by (pair_id_column, repo_identifier). Only a "match" has a confidence.
+    """
+    from sci_soft_models import binary_article_repo_em
+
+    assert all(label in ("match", "no-match") for label, _ in scores.values())
+    details = binary_article_repo_em.get_model_details("optimized")
+    score_table = pl.DataFrame(
+        [(key[0], key[1], label, score) for key, (label, score) in scores.items()],
+        schema={
+            pair_id_column: pl.String,
+            "repo_identifier": pl.String,
+            "armm_label": pl.String,
+            "score": pl.Float64,
+        },
+        orient="row",
+    )
+    return (
+        pairs.join(score_table, on=[pair_id_column, "repo_identifier"], how="left")
+        .with_columns(
+            pl.when(pl.col("armm_label") == "match")
+            .then(pl.col("score"))
+            .alias("armm_confidence"),
+            pl.lit(details.name).alias("armm_model_name"),
+            pl.lit(details.version).alias("armm_model_version"),
+        )
+        .with_columns(
+            ((pl.col("armm_label") == "match") & (pl.col("armm_confidence") >= ARMM_THRESHOLD))
+            .fill_null(False)
+            .alias("pass_09994")
+        )
+        .drop("score")
+    )
+
+
+def score_adamm(
+    adamm_inputs: dict[PairKey, tuple[list[dev_author_em.DeveloperDetails], list[str]]],
+) -> dict[PairKey, dict[str, Any]]:
+    """Run the ADAMM per pair; return the best confidence and every (author, user, score)."""
+    from sci_soft_models import dev_author_em
+
+    from rs_graph.enrichment import entity_matching
+
+    model = entity_matching._get_dev_author_model()
+    scores: dict[PairKey, dict[str, Any]] = {}
+    for key, (devs, authors) in tqdm(adamm_inputs.items(), desc="ADAMM pairs"):
+        matches = (
+            dev_author_em.match_devs_and_authors(
+                devs=devs, authors=authors, loaded_dev_author_em_model=model
+            )
+            if devs and authors
+            else []
+        )
+        scores[key] = {
+            "max_confidence": max((m.confidence for m in matches), default=None),
+            "matches": [(m.author, m.dev.username, m.confidence) for m in matches],
+        }
+    return scores
 
 
 ###############################################################################
-# DOIs, links, HTTP sessions and atomic writes
+# DOIs, links, HTTP, S3 and atomic writes
 
 
 def clean_doi(value: Any) -> str | None:
     """Lowercase a DOI and strip any doi.org URL or "doi:" prefix; None when nothing is left."""
     if not isinstance(value, str):
         return None
-    cleaned = re.sub(r"^(https?://(dx\.)?doi\.org/|doi:\s*)", "", value.strip().lower())
+    cleaned = re.sub(DOI_PREFIX_PATTERN, "", value.strip().lower())
     return cleaned or None
 
 
@@ -601,7 +707,7 @@ def thread_session() -> requests.Session:
 
 
 @backoff.on_exception(backoff.expo, requests.RequestException, max_tries=3)
-def get(url: str, params: dict[str, Any] | None = None) -> requests.Response | None:
+def http_get(url: str, params: dict[str, Any] | None = None) -> requests.Response | None:
     """GET with retries; return None for a missing or non-public URL (403, 404), else raise."""
     response = thread_session().get(url, params=params, timeout=HTTP_TIMEOUT_SECONDS)
     if response.status_code in (403, 404):
@@ -641,66 +747,92 @@ def write_atomic(path: Path, data: bytes) -> None:
     tmp_path.replace(path)
 
 
-###############################################################################
-# Enriched fields
-
-
-def readme_flags(readme: str | None, arxiv_id: str) -> dict[str, bool | None]:
-    if readme is None:
-        return dict.fromkeys([*README_FLAG_PATTERNS, "readme_mentions_arxiv_id"])
-    flags: dict[str, bool | None] = {
-        name: pattern.search(readme) is not None
-        for name, pattern in README_FLAG_PATTERNS.items()
-    }
-    flags["readme_mentions_arxiv_id"] = arxiv_id in readme
-    return flags
-
-
-def to_date(value: date | datetime | None) -> date | None:
-    return value.date() if isinstance(value, datetime) else value
-
-
-def enriched_fields(
-    link: dict[str, Any],
-    article_models: types.OpenAlexResultModels,
-    github_models: types.GitHubResultModels,
-) -> dict[str, Any]:
-    doc = article_models.document_model
-    repo = github_models.repository_model
-    readme = (
-        github_models.repository_readme_model.content
-        if github_models.repository_readme_model
-        else None
+def ends_in_cut_link(line: str, hosts: tuple[str, ...] = ("github",)) -> bool:
+    """Return True when the line ends in a link (to one of `hosts`) cut over the line break."""
+    tokens = line.split()
+    tail = tokens[-1].lower() if tokens else ""
+    if not tail.endswith(LINK_CUT_ENDINGS):
+        return False
+    return (
+        any(host in tail for host in hosts)
+        or re.fullmatch(r"https?://(www\.)?", tail) is not None
     )
-    contributors = github_models.repository_contributor_details or []
-    created = to_date(repo.creation_datetime)
-    published = to_date(doc.publication_date)
 
-    return {
-        "openalex_title": doc.title,
-        "publication_date": published,
-        "abstract": article_models.document_abstract_model.content,
-        "author_names": [
-            r.researcher_model.name for r in article_models.researcher_details or []
-        ],
-        "repo_description": repo.description,
-        "repo_created": repo.creation_datetime,
-        "repo_last_pushed": repo.last_pushed_datetime,
-        "stars": repo.stargazers_count,
-        "forks": repo.forks_count,
-        "is_fork": repo.is_fork,
-        "commits_count": repo.commits_count,
-        "primary_language": repo.primary_language,
-        "topics": repo.topics.split(";") if repo.topics else [],
-        "readme": readme,
-        "contributor_usernames": [c.developer_account_model.username for c in contributors],
-        "contributor_names": [
-            c.developer_account_model.name
-            for c in contributors
-            if c.developer_account_model.name is not None
-        ],
-        "repo_created_minus_pub_days": (
-            (created - published).days if created and published else None
-        ),
-        **readme_flags(readme, link["arxiv_id"]),
-    }
+
+def join_lines(
+    lines: list[str], separator: str = " ", hosts: tuple[str, ...] = ("github",)
+) -> tuple[str, list[int]]:
+    """Join text lines, gluing a link cut over a line break back together.
+
+    Returns the text and each line's start offset in it. The character the line ended on stays.
+    """
+    pieces: list[str] = []
+    starts: list[int] = []
+    offset = 0
+    for i, line in enumerate(lines):
+        if i > 0:
+            glue = "" if ends_in_cut_link(lines[i - 1], hosts) else separator
+            pieces.append(glue)
+            offset += len(glue)
+        starts.append(offset)
+        pieces.append(line)
+        offset += len(line)
+    return "".join(pieces), starts
+
+
+def s3_client() -> Any:
+    """Return this thread's S3 client, created on first use."""
+    import boto3
+    from botocore.config import Config
+
+    if not hasattr(_THREAD_LOCAL, "s3"):
+        config = Config(
+            max_pool_connections=S3_POOL_CONNECTIONS,
+            retries={"max_attempts": 10, "mode": "adaptive"},
+        )
+        _THREAD_LOCAL.s3 = boto3.client("s3", region_name="us-east-1", config=config)
+    return _THREAD_LOCAL.s3
+
+
+class S3RangeFile(io.RawIOBase):
+    """Seekable read-only view of a requester-pays S3 object, fetched with ranged GETs."""
+
+    def __init__(self, bucket: str, key: str, size: int) -> None:
+        self._bucket = bucket
+        self._key = key
+        self._size = size
+        self._pos = 0
+
+    def readable(self) -> bool:
+        """Report that reading is supported."""
+        return True
+
+    def seekable(self) -> bool:
+        """Report that seeking is supported."""
+        return True
+
+    def tell(self) -> int:
+        """Return the current offset."""
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        """Move to an offset, as io does."""
+        base = {io.SEEK_SET: 0, io.SEEK_CUR: self._pos, io.SEEK_END: self._size}[whence]
+        self._pos = max(0, base + offset)
+        return self._pos
+
+    def readinto(self, buffer: Any) -> int:
+        """Fill the buffer with one ranged read."""
+        if self._pos >= self._size:
+            return 0
+        end = min(self._pos + len(buffer), self._size) - 1
+        response = s3_client().get_object(
+            Bucket=self._bucket,
+            Key=self._key,
+            Range=f"bytes={self._pos}-{end}",
+            RequestPayer="requester",
+        )
+        data = response["Body"].read()
+        buffer[: len(data)] = data
+        self._pos += len(data)
+        return len(data)

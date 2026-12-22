@@ -35,10 +35,11 @@ from . import utils
 
 ###############################################################################
 
+# Stays "socarxiv-github": it labels rows in the RS-Graph database and the saved files
 SOURCE_NAME = "socarxiv-github"
 PROVIDER = "socarxiv"
 DEFAULT_SAMPLE_SIZE = 1000
-DEFAULT_SEED = 20261222
+DEFAULT_SEED = utils.DEFAULT_SEED
 OSF_API = "https://api.osf.io/v2/preprints/"
 OSF_DOWNLOAD = "https://osf.io/download/{file_id}/"
 OSF_FILES = "https://files.osf.io/v1/resources/{preprint_id}/providers/osfstorage/{file_id}"
@@ -48,10 +49,6 @@ REQUESTS_PER_SECOND = 1.0
 PAUSE_AFTER_429_SECONDS = 20
 TIMEOUT_SECONDS = 120
 MAX_FILE_BYTES = 150 * 1024 * 1024
-CONTEXT_CHARS = 300
-AVAILABILITY_SECTIONS = ("availability_statement", "submission_data_links")
-
-PairKey = utils.PairKey
 
 NUMBERING = re.compile(r"^\s*(?:[0-9IVX]+(?:\.[0-9]+)*\.?|[A-Z]\.)\s+")
 REFERENCES_HEADING = re.compile(
@@ -394,25 +391,6 @@ def _looks_like_heading(text: str) -> bool:
 # Step 3a: PDF
 
 
-def _join_lines(lines: list[str]) -> str:
-    """Join a block's lines, closing line breaks that split a GitHub URL."""
-    out = ""
-    for line in (raw.rstrip() for raw in lines):
-        if not out:
-            out = line
-            continue
-        tail = out.rsplit(None, 1)[-1] if out.strip() else ""
-        nxt = line.lstrip()
-        url_tail = "github" in tail.lower() and not out.endswith(" ")
-        joins = nxt and (
-            (url_tail and tail[-1] in "/-_~=")
-            or (url_tail and tail[-1] == "." and nxt[0].isalnum() and nxt[0].islower())
-            or re.search(r"https?://(www\.)?$", tail, re.IGNORECASE)
-        )
-        out = out + nxt if joins else f"{out} {nxt}"
-    return out
-
-
 def _block_entry(
     block: dict[str, Any], page_no: int, height: float, char_sizes: dict[float, int]
 ) -> dict[str, Any] | None:
@@ -429,7 +407,7 @@ def _block_entry(
                 sizes.append((size, n))
                 char_sizes[size] = char_sizes.get(size, 0) + n
                 bold = bold and bool(s.get("flags", 0) & 16)
-    text = _join_lines(lines).strip()
+    text = utils.join_lines([line.rstrip() for line in lines])[0].strip()
     if not text:
         return None
     weighted = [size for size, n in sizes for _ in range(min(n, 50))]
@@ -602,8 +580,8 @@ def _context(text: str, url: str) -> str:
     text = " ".join(text.split())
     core = _norm_url(url)[:40]
     index = text.lower().find(core)
-    start = max(0, index - CONTEXT_CHARS // 2) if index >= 0 else 0
-    return text[start : start + CONTEXT_CHARS]
+    start = max(0, index - utils.CONTEXT_CHARS // 2) if index >= 0 else 0
+    return text[start : start + utils.CONTEXT_CHARS]
 
 
 def links_from_units(units: list[Unit]) -> list[dict[str, Any]]:
@@ -669,7 +647,7 @@ def metadata_hits(record: dict[str, Any]) -> list[dict[str, Any]]:
                     "origin": "metadata",
                     "page": None,
                     "availability_language": True,
-                    "context": value[:CONTEXT_CHARS],
+                    "context": value[: utils.CONTEXT_CHARS],
                 },
             )
     return list(hits.values())
@@ -817,7 +795,7 @@ def load_scan_cache(cache_dir: Path) -> tuple[pl.DataFrame, pl.DataFrame]:
 # Step 6: parse links
 
 
-def parse_links(hits_df: pl.DataFrame) -> pl.DataFrame:
+def parse_hits(hits_df: pl.DataFrame) -> pl.DataFrame:
     """Run each URL through the code host parser and record how it went."""
     schema = {
         **HITS_SCHEMA,
@@ -856,10 +834,6 @@ def build_pairs(
             pl.col("origin").unique().sort().alias("origins"),
             pl.len().alias("n_mentions"),
             pl.col("context").alias("contexts"),
-            pl.col("section")
-            .is_in(list(AVAILABILITY_SECTIONS))
-            .any()
-            .alias("in_availability_statement"),
             pl.col("availability_language").any().alias("any_availability_language"),
         )
         .with_columns(
@@ -869,11 +843,7 @@ def build_pairs(
     )
     print(f"Candidate (preprint DOI, repo) pairs, whole source: {len(pairs)}")
 
-    # Check the versioned preprint DOI, the unversioned one and the published DOI
-    new_pairs = utils.drop_pairs_already_in_rs_graph(
-        pairs.with_columns(pl.col("doi").str.replace(r"_v\d+$", "").alias("unversioned_doi")),
-        ("doi", "unversioned_doi", "published_doi"),
-    )
+    new_pairs = utils.drop_pairs_already_in_rs_graph(add_primary_and_alternate_dois(pairs))
     n_existing = len(pairs) - len(new_pairs)
     print(f"Already in RS-Graph (any DOI form): {n_existing}; new pairs: {len(new_pairs)}")
 
@@ -894,204 +864,27 @@ def build_pairs(
 
 
 ###############################################################################
-# Step 8: OpenAlex and GitHub enrichment
+# Step 8: primary and alternate DOIs, OpenAlex and GitHub enrichment, ARMM scoring
 
 
-def enrich(
-    pairs: pl.DataFrame,
-    github_tokens_file: str = ".github-tokens.yml",
-    open_alex_tokens_file: str = ".open-alex-tokens.yml",
-    cache_dir: str | Path | None = None,
-) -> tuple[pl.DataFrame, pl.DataFrame, list[Any]]:
-    """Fetch OpenAlex and GitHub data; return enriched pairs, the ARMM input table, errors."""
-    cache_path = Path(cache_dir) if cache_dir else Path("cache")
-    pair_rows = pairs.to_dicts()
-
-    # Try the versioned preprint DOI, then the unversioned one, then the published DOI
-    candidates = {
-        row["doi"]: [
-            d
-            for d in dict.fromkeys(
-                [row["doi"], re.sub(r"_v\d+$", "", row["doi"]), row.get("published_doi")]
-            )
-            if d
-        ]
-        for row in pair_rows
-    }
-    articles: dict[str, Any] = {}
-    remaining = dict(candidates)
-    for attempt in range(3):
-        todo = {
-            doi: options[attempt]
-            for doi, options in remaining.items()
-            if len(options) > attempt
-        }
-        if not todo:
-            break
-        fetched = utils.fetch_articles(
-            sorted(set(todo.values())), open_alex_tokens_file, cache_path, SOURCE_NAME
-        )
-        for doi, lookup in todo.items():
-            result = fetched[lookup]
-            if not isinstance(result, types.ErrorResult) or doi not in articles:
-                articles[doi] = (lookup, result)
-        remaining = {
-            doi: options
-            for doi, options in remaining.items()
-            if isinstance(articles[doi][1], types.ErrorResult)
-        }
-
-    repos = utils.fetch_repos(
-        sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
-        github_tokens_file,
-        cache_path,
-        SOURCE_NAME,
-    )
-
-    errors: dict[PairKey, Any] = {}
-    out_rows: list[dict[str, Any]] = []
-    armm_rows: list[dict[str, Any]] = []
-    for row in pair_rows:
-        key = (row["doi"], row["repo_identifier"])
-        lookup_doi, article_result = articles[row["doi"]]
-        repo_result = repos[row["repo_identifier"]]
-        out: dict[str, Any] = {**row, "openalex_lookup_doi": lookup_doi}
-        if isinstance(article_result, types.ErrorResult):
-            errors[key] = article_result
-        elif isinstance(repo_result, types.ErrorResult):
-            errors[key] = repo_result
-        else:
-            built = utils.build_model_inputs(key, article_result, repo_result, SOURCE_NAME)
-            if isinstance(built, types.ErrorResult):
-                errors[key] = built
-            else:
-                out.update(built.fields)
-                armm_rows.append(_armm_row(key, built.armm))
-        error = errors.get(key)
-        out["enrichment_ok"] = error is None
-        out["error_step"] = error.step if error else None
-        out["error_message"] = error.error[:300] if error else None
-        out_rows.append(out)
-    print(f"Enriched ok: {len(armm_rows)}; enrichment errors: {len(errors)}")
-    enriched = pl.DataFrame(out_rows, infer_schema_length=None)
-    armm_table = pl.DataFrame(armm_rows, infer_schema_length=None)
-    return enriched, armm_table, list(errors.values())
+def add_primary_and_alternate_dois(pairs: pl.DataFrame) -> pl.DataFrame:
+    """Add primary_doi and alternate_doi (the alternate has no _vN suffix)."""
+    return utils.add_primary_and_alternate_dois(pairs, "doi", strip_version=True)
 
 
-def _armm_row(key: PairKey, armm: Any) -> dict[str, Any]:
-    article = armm.article_details
-    repo = armm.repository_details
-    return {
-        "doi": key[0],
-        "repo_identifier": key[1],
-        "article_title": article.title,
-        "article_doi": article.doi,
-        "article_publication_date": str(article.publication_date)
-        if article.publication_date
-        else None,
-        "article_abstract_content": article.abstract_content,
-        **{
-            f"repo_{name}": (
-                str(value)
-                if name in ("creation_datetime", "last_pushed_datetime") and value is not None
-                else value
-            )
-            for name, value in vars(repo).items()
-        },
-    }
+def candidate_dois(row: dict[str, Any]) -> list[str]:
+    """Return the DOIs to look up in OpenAlex: preprint, preprint without _vN, published."""
+    versioned = [row["doi"], re.sub(r"_v\d+$", "", row["doi"]), row["published_doi"]]
+    return [doi for doi in dict.fromkeys(versioned) if doi]
+
+
+# Enrichment is utils.enrich_pairs(pairs, ..., candidate_dois=candidate_dois). The ARMM input
+# strings it makes (utils.armm_input_text) can be scored here or on another machine with
+# utils.score_armm, then attached with utils.add_armm_columns.
 
 
 ###############################################################################
-# Step 9: ARMM scoring
-
-
-def _armm_pairs(rows: list[dict[str, Any]]) -> list[Any]:
-    from sci_soft_models import binary_article_repo_em as armm_mod
-
-    return [
-        armm_mod.InferenceReadyArticleRepositoryPair(
-            article_details=armm_mod.ArticleDetails(
-                title=r["article_title"],
-                doi=r["article_doi"],
-                publication_date=r["article_publication_date"],
-                abstract_content=r["article_abstract_content"],
-            ),
-            repository_details=armm_mod.RepositoryDetails(
-                **{
-                    k.removeprefix("repo_"): v
-                    for k, v in r.items()
-                    if k.startswith("repo_") and k != "repo_identifier"
-                }
-            ),
-        )
-        for r in rows
-    ]
-
-
-def armm_input_strings(armm_table: pl.DataFrame) -> pl.DataFrame:
-    """Render each pair as the exact ARMM input string (model_choice="optimized")."""
-    from sci_soft_models.binary_article_repo_em import main as armm_main
-
-    rows = armm_table.to_dicts()
-    texts = [
-        armm_main._prepare_input(p.article_details, p.repository_details, "optimized")
-        for p in _armm_pairs(rows)
-    ]
-    return armm_table.select("doi", "repo_identifier").with_columns(pl.Series("text", texts))
-
-
-def apply_armm_scores(raw_scores: pl.DataFrame) -> pl.DataFrame:
-    """Turn raw pipeline labels and scores into the same columns score_armm_table returns."""
-    from sci_soft_models import binary_article_repo_em as armm_mod
-
-    details = armm_mod.get_model_details("optimized")
-    is_match = pl.col("raw_label") == "match"
-    return raw_scores.select(
-        "doi",
-        "repo_identifier",
-        pl.when(is_match)
-        .then(pl.lit("match"))
-        .otherwise(pl.lit("no-match"))
-        .alias("armm_label"),
-        pl.when(is_match).then(pl.col("raw_score")).alias("armm_confidence"),
-        pl.lit(details.name).alias("armm_model_name"),
-        pl.lit(details.version).alias("armm_model_version"),
-        (is_match & (pl.col("raw_score") >= utils.ARMM_THRESHOLD)).alias("pass_09994"),
-        "raw_label",
-        "raw_score",
-    )
-
-
-def score_armm_table(armm_table: pl.DataFrame) -> pl.DataFrame:
-    """Score an ARMM input table; return doi, repo_identifier, label, confidence, model."""
-    from ...enrichment import entity_matching
-
-    rows = armm_table.to_dicts()
-    inputs = {
-        (r["doi"], r["repo_identifier"]): p
-        for r, p in zip(rows, _armm_pairs(rows), strict=True)
-    }
-    model = entity_matching._get_article_repo_model()
-    matched = utils.match_armm_batches(inputs, model, progress=True)
-    results = utils.armm_results_for_keys(list(inputs), matched)
-    return pl.DataFrame(
-        [
-            {
-                "doi": doi,
-                "repo_identifier": repo_identifier,
-                "armm_label": result["label"],
-                "armm_confidence": result["confidence"],
-                "armm_model_name": result["model_name"],
-                "armm_model_version": result["model_version"],
-                "pass_09994": result["confidence"] is not None
-                and result["confidence"] >= utils.ARMM_THRESHOLD,
-            }
-            for (doi, repo_identifier), result in results.items()
-        ]
-    )
-
-
-###############################################################################
+# Step 9: the dataset
 
 
 def get_dataset(
@@ -1103,21 +896,28 @@ def get_dataset(
     open_alex_tokens_file: str = ".open-alex-tokens.yml",
     cache_dir: str | None = None,
     **kwargs: Any,
-) -> Any:
+) -> types.SuccessAndErroredResultsLists[types.BasicRepositoryDocumentPair]:
     """Return every sampled pair the ARMM matches at confidence >= 0.9994."""
     preprints = pl.read_parquet(scanned_preprints_file)
-    parsed = parse_links(pl.read_parquet(hits_file))
+    parsed = parse_hits(pl.read_parquet(hits_file))
     _, sampled, _ = build_pairs(preprints, parsed, sample_size, seed)
-    enriched, armm_table, errors = enrich(
-        sampled, github_tokens_file, open_alex_tokens_file, cache_dir
+    enrichment = utils.enrich_pairs(
+        sampled,
+        SOURCE_NAME,
+        github_tokens_file,
+        open_alex_tokens_file,
+        Path(cache_dir) if cache_dir else Path("cache"),
+        candidate_dois=candidate_dois,
     )
-    scored = enriched.join(score_armm_table(armm_table), on=["doi", "repo_identifier"])
+    texts = {key: utils.armm_input_text(p) for key, p in enrichment.armm_inputs.items()}
+    scored = utils.add_armm_columns(enrichment.table, utils.score_armm(texts))
     pairs = [
         types.BasicRepositoryDocumentPair(
             source=SOURCE_NAME,
             repo_url=row["repo_url"],
-            paper_doi=row["doi"],
+            paper_doi=row["primary_doi"],
             paper_extra_data={
+                "alternate_doi": row["alternate_doi"],
                 "armm_confidence": row["armm_confidence"],
                 "armm_model_name": row["armm_model_name"],
                 "armm_model_version": row["armm_model_version"],
@@ -1128,8 +928,7 @@ def get_dataset(
         for row in scored.filter(pl.col("pass_09994")).to_dicts()
     ]
     print(f"Total matched at >= {utils.ARMM_THRESHOLD}: {len(pairs)}")
-    print(f"Total errored: {len(errors)}")
+    print(f"Total errored: {len(enrichment.errors)}")
     return types.SuccessAndErroredResultsLists(
-        successful_results=pairs,
-        errored_results=errors,
+        successful_results=pairs, errored_results=enrichment.errors
     )

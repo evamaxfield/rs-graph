@@ -3,6 +3,7 @@
 Steps: list every ChemRxiv DOI from Crossref, scan abstracts (and PDFs when available) for
 GitHub links, group links into (DOI, repository) pairs, drop pairs RS-Graph already has, and
 enrich through OpenAlex and GitHub so the ARMM can score them elsewhere.
+It has no annotation sheet or dataset yet; add them as pmc.py does when they are needed.
 Outputs and run scripts live in research/rs-graph-chemrxiv/.
 """
 
@@ -10,7 +11,6 @@ from __future__ import annotations
 
 import io
 import json
-import pickle
 import random
 import re
 import time
@@ -19,14 +19,14 @@ from typing import Any
 
 import polars as pl
 
-from ... import types
 from . import jats, utils
 
 ###############################################################################
 
+# Stays "chemrxiv-github": it labels rows in the RS-Graph database and the saved files
 SOURCE_NAME = "chemrxiv-github"
 DEFAULT_SAMPLE_SIZE = 1000
-DEFAULT_SEED = 20261222
+DEFAULT_SEED = utils.DEFAULT_SEED
 CHEMRXIV_DOI_PREFIX = "10.26434"
 OPENALEX_CHEMRXIV_SOURCE = "S4393918830"
 CROSSREF_WORKS_URL = f"https://api.crossref.org/prefixes/{CHEMRXIV_DOI_PREFIX}/works"
@@ -105,7 +105,7 @@ WORKS_SCHEMA: dict[str, Any] = {
 
 def _get_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
     """GET a JSON API response."""
-    response = utils.get(url, params)
+    response = utils.http_get(url, params)
     assert response is not None
     return response.json()
 
@@ -238,17 +238,19 @@ def openalex_fulltext_counts(
 
 def links_from_text(text: str | None, section: str) -> list[dict[str, str]]:
     """GitHub URLs in plain text, each with its section and surrounding context."""
+    if not text:
+        return []
     hits: dict[str, dict[str, str]] = {}
     for url in utils.find_github_urls(text):
-        if url in hits or text is None:
+        if url in hits:
             continue
         index = text.lower().find(url.lower())
-        start = max(0, index - jats.CONTEXT_CHARS // 2)
+        start = max(0, index - utils.CONTEXT_CHARS // 2)
         hits[url] = {
             "url": url,
             "section": section,
             "element_tag": "text",
-            "context": text[start : start + jats.CONTEXT_CHARS],
+            "context": text[start : start + utils.CONTEXT_CHARS],
         }
     return list(hits.values())
 
@@ -257,9 +259,8 @@ def _pdf_lines(pdf_bytes: bytes) -> list[str]:
     from pdfminer.high_level import extract_text
 
     text = extract_text(io.BytesIO(pdf_bytes))
-    # Rejoin URLs that the PDF wrapped across lines
-    text = re.sub(r"(github\.com/\S*?)-?\n(\S)", r"\1\2", text, flags=re.IGNORECASE)
-    return text.splitlines()
+    # Rejoin links that the PDF wrapped across lines
+    return utils.join_lines(text.splitlines(), separator="\n")[0].splitlines()
 
 
 def links_from_pdf(pdf_bytes: bytes) -> list[dict[str, str]]:
@@ -276,7 +277,7 @@ def links_from_pdf(pdf_bytes: bytes) -> list[dict[str, str]]:
             continue
         window = " ".join(lines[max(0, i - 2) : i + 3])
         for hit in links_from_text(line, section):
-            hit["context"] = window[: jats.CONTEXT_CHARS * 2]
+            hit["context"] = window[: utils.CONTEXT_CHARS * 2]
             hit["element_tag"] = "pdf_line"
             hits.append(hit)
     return hits
@@ -314,6 +315,13 @@ def scan_abstracts(preprints: pl.DataFrame) -> pl.DataFrame:
 # Step 4: sample, pairs, dedup
 
 
+def add_primary_and_alternate_dois(pairs: pl.DataFrame) -> pl.DataFrame:
+    """Add primary_doi and alternate_doi; the alternate is the version-free preprint DOI."""
+    return utils.add_primary_and_alternate_dois(
+        pairs.with_columns(pl.coalesce("base_doi", "doi").alias("preprint_doi")), "preprint_doi"
+    )
+
+
 def build_pairs(
     preprints: pl.DataFrame,
     hits_df: pl.DataFrame,
@@ -336,10 +344,6 @@ def build_pairs(
             pl.col("section").unique().sort().alias("sections"),
             pl.len().alias("n_mentions"),
             pl.col("context"),
-            pl.col("section")
-            .is_in(list(jats.AVAILABILITY_SECTIONS))
-            .any()
-            .alias("in_availability_statement"),
         )
         .rename({"context": "contexts"})
         .join(
@@ -348,11 +352,11 @@ def build_pairs(
             how="left",
         )
         .with_columns(("https://github.com/" + pl.col("repo_identifier")).alias("repo_url"))
+        .pipe(add_primary_and_alternate_dois)
     )
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
 
-    # RS-Graph may hold the preprint under its base DOI or its journal DOI
-    kept = utils.drop_pairs_already_in_rs_graph(pairs, ("doi", "base_doi", "published_doi"))
+    kept = utils.drop_pairs_already_in_rs_graph(pairs)
     stats = {
         "eligible_preprints": len(eligible),
         "sampled_preprints": len(sampled),
@@ -364,74 +368,20 @@ def build_pairs(
 
 
 ###############################################################################
-# Step 5: enrich, ready for ARMM scoring (scoring itself runs elsewhere)
+# Step 5: enrich with utils.enrich_pairs, then export ARMM inputs (scoring runs elsewhere)
 
 
-def enrich_pairs(
-    pairs: pl.DataFrame,
-    github_tokens_file: str = ".github-tokens.yml",
-    open_alex_tokens_file: str = ".open-alex-tokens.yml",
-    cache_dir: Path | None = None,
-) -> pl.DataFrame:
-    """Fetch OpenAlex and GitHub data; try the version DOI, then the base DOI, in OpenAlex."""
-    rows = pairs.to_dicts()
-    tried = sorted({r["doi"] for r in rows})
-    articles = utils.fetch_articles(tried, open_alex_tokens_file, cache_dir, SOURCE_NAME)
-    retry = sorted(
-        {
-            r["base_doi"]
-            for r in rows
-            if isinstance(articles[r["doi"]], types.ErrorResult)
-            and r["base_doi"]
-            and r["base_doi"] != r["doi"]
-        }
-    )
-    if retry:
-        articles.update(
-            utils.fetch_articles(retry, open_alex_tokens_file, cache_dir, SOURCE_NAME)
-        )
-    repos = utils.fetch_repos(
-        sorted({(r["repo_owner"], r["repo_name"]) for r in rows}),
-        github_tokens_file,
-        cache_dir,
-        SOURCE_NAME,
-    )
-
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        article = articles[row["doi"]]
-        doi_used = row["doi"]
-        if isinstance(article, types.ErrorResult) and row["base_doi"] in articles:
-            article, doi_used = articles[row["base_doi"]], row["base_doi"]
-        repo = repos[row["repo_identifier"]]
-        record: dict[str, Any] = {**row, "openalex_doi_used": doi_used}
-        if isinstance(article, types.ErrorResult):
-            record.update(enrichment_ok=False, error_step=article.step, error=article.error)
-        elif isinstance(repo, types.ErrorResult):
-            record.update(enrichment_ok=False, error_step=repo.step, error=repo.error)
-        else:
-            fields = utils.enriched_fields({"arxiv_id": ""}, article, repo)
-            fields.pop("readme_mentions_arxiv_id", None)
-            record.update(enrichment_ok=True, error_step=None, error=None, **fields)
-        out.append(record)
-    enriched = pl.DataFrame(out, infer_schema_length=None)
-    print(f"Enriched ok: {enriched['enrichment_ok'].sum()} of {len(enriched)}")
-    return enriched
+def candidate_dois(row: dict[str, Any]) -> list[str]:
+    """Return the DOIs to look up in OpenAlex: the version DOI, then the base DOI."""
+    return [doi for doi in dict.fromkeys([row["doi"], row["base_doi"]]) if doi]
 
 
-def export_armm_inputs(enriched: pl.DataFrame, cache_dir: Path, out_path: Path) -> int:
-    """Write ARMM input strings as JSON lines from the enrichment caches, to score remotely."""
-    count = 0
+def export_armm_inputs(armm_inputs: dict[utils.PairKey, Any], out_path: Path) -> int:
+    """Write ARMM input strings as JSON lines, to score remotely."""
     with open(out_path, "w") as f:
-        for row in enriched.filter(pl.col("enrichment_ok")).iter_rows(named=True):
-            doi = utils.safe_name(row["openalex_doi_used"])
-            repo = utils.safe_name(row["repo_identifier"])
-            article = pickle.loads((cache_dir / "articles" / f"{doi}.pkl").read_bytes())
-            github = pickle.loads((cache_dir / "repos" / f"{repo}.pkl").read_bytes())
-            pair = utils.build_armm_input(article, github)
+        for (doi, repo_identifier), pair in armm_inputs.items():
             text = utils.armm_input_text(pair)
-            key = {"doi": row["doi"], "repo_identifier": row["repo_identifier"]}
-            f.write(json.dumps({**key, "text": text}) + "\n")
-            count += 1
-    print(f"ARMM input strings written: {count}")
-    return count
+            f.write(json.dumps({"doi": doi, "repo_identifier": repo_identifier, "text": text}))
+            f.write("\n")
+    print(f"ARMM input strings written: {len(armm_inputs)}")
+    return len(armm_inputs)

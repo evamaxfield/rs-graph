@@ -14,14 +14,13 @@ import io
 import json
 import random
 import re
-import threading
 import time
 import traceback
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import backoff
 import polars as pl
@@ -31,16 +30,13 @@ from tqdm import tqdm
 from ... import types
 from . import annotation_sheet, jats, utils
 
-if TYPE_CHECKING:
-    from sci_soft_models import binary_article_repo_em
-
 ###############################################################################
 
+# Stays "medrxiv-github": it labels rows in the RS-Graph database and the saved files
 SOURCE_NAME = "medrxiv-github"
 DEFAULT_SAMPLE_SIZE = 1000
-DEFAULT_SEED = 20261222
+DEFAULT_SEED = utils.DEFAULT_SEED
 BUCKET = "medrxiv-src-monthly"
-S3_REGION = "us-east-1"
 S3_PREFIXES = ("Current_Content/", "Back_Content/")
 API_URL = "https://api.biorxiv.org/details/medrxiv/2019-01-01/2026-12-31"
 API_PAGE_SIZE = 100
@@ -49,12 +45,9 @@ API_DOI_WORKERS = 4
 API_PAUSE_SECONDS = 0.2
 API_TIMEOUT_SECONDS = 60
 SCAN_WORKERS = 64
-S3_POOL_CONNECTIONS = 10
 BUFFER_SIZE = 1 << 16
 XML_MEMBER_PATTERN = re.compile(r"^content/[^/]+\.xml$")
 DIGIT_XML_MEMBER_PATTERN = re.compile(r"^content/\d+\.xml$")
-
-PairKey = utils.PairKey
 
 OBJECTS_SCHEMA: dict[str, Any] = {
     "key": pl.String,
@@ -85,22 +78,6 @@ METADATA_SCHEMA: dict[str, Any] = {
 ###############################################################################
 # Step 1: list the bucket
 
-_thread_local = threading.local()
-
-
-def _s3_client() -> Any:
-    """Return this thread's S3 client, created on first use."""
-    import boto3
-    from botocore.config import Config
-
-    if not hasattr(_thread_local, "s3"):
-        config = Config(
-            max_pool_connections=S3_POOL_CONNECTIONS,
-            retries={"max_attempts": 10, "mode": "adaptive"},
-        )
-        _thread_local.s3 = boto3.client("s3", region_name=S3_REGION, config=config)
-    return _thread_local.s3
-
 
 def list_meca_objects(cache_dir: Path) -> pl.DataFrame:
     """List every .meca object (key, size, last_modified), cached as parquet."""
@@ -109,7 +86,7 @@ def list_meca_objects(cache_dir: Path) -> pl.DataFrame:
         return pl.read_parquet(cache_path)
 
     rows: list[dict[str, Any]] = []
-    paginator = _s3_client().get_paginator("list_objects_v2")
+    paginator = utils.s3_client().get_paginator("list_objects_v2")
     for prefix in S3_PREFIXES:
         for page in paginator.paginate(Bucket=BUCKET, Prefix=prefix, RequestPayer="requester"):
             rows.extend(
@@ -132,47 +109,9 @@ def list_meca_objects(cache_dir: Path) -> pl.DataFrame:
 # Step 2: read only the XML member of a MECA zip with ranged GETs
 
 
-class _S3RangeFile(io.RawIOBase):
-    """Seekable read-only view of an S3 object, fetched with ranged GETs."""
-
-    def __init__(self, key: str, size: int) -> None:
-        self._key = key
-        self._size = size
-        self._pos = 0
-
-    def readable(self) -> bool:
-        return True
-
-    def seekable(self) -> bool:
-        return True
-
-    def tell(self) -> int:
-        return self._pos
-
-    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
-        base = {io.SEEK_SET: 0, io.SEEK_CUR: self._pos, io.SEEK_END: self._size}[whence]
-        self._pos = max(0, base + offset)
-        return self._pos
-
-    def readinto(self, buffer: Any) -> int:
-        if self._pos >= self._size:
-            return 0
-        end = min(self._pos + len(buffer), self._size) - 1
-        response = _s3_client().get_object(
-            Bucket=BUCKET,
-            Key=self._key,
-            Range=f"bytes={self._pos}-{end}",
-            RequestPayer="requester",
-        )
-        data = response["Body"].read()
-        buffer[: len(data)] = data
-        self._pos += len(data)
-        return len(data)
-
-
 def read_meca_xml(key: str, size: int) -> bytes | None:
     """Read the article JATS XML out of one MECA zip; None if it has no article XML."""
-    raw = io.BufferedReader(_S3RangeFile(key, size), buffer_size=BUFFER_SIZE)
+    raw = io.BufferedReader(utils.S3RangeFile(BUCKET, key, size), buffer_size=BUFFER_SIZE)
     with zipfile.ZipFile(raw) as zf:
         names = [n for n in zf.namelist() if XML_MEMBER_PATTERN.match(n)]
         digit_names = [n for n in names if DIGIT_XML_MEMBER_PATTERN.match(n)]
@@ -428,10 +367,6 @@ def sample_articles(
             pl.col("section").unique().sort().alias("sections"),
             pl.len().alias("n_mentions"),
             pl.col("context").alias("contexts"),
-            pl.col("section")
-            .is_in(list(jats.AVAILABILITY_SECTIONS))
-            .any()
-            .alias("in_availability_statement"),
         )
         .with_columns(("https://github.com/" + pl.col("repo_identifier")).alias("repo_url"))
         .join(
@@ -440,9 +375,10 @@ def sample_articles(
             how="left",
         )
     )
+    pairs = utils.add_primary_and_alternate_dois(pairs)
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
 
-    kept = utils.drop_pairs_already_in_rs_graph(pairs, ("doi", "published_doi"))
+    kept = utils.drop_pairs_already_in_rs_graph(pairs)
     stats = {
         "eligible_articles": len(eligible),
         "sampled_articles": len(sampled),
@@ -456,109 +392,32 @@ def sample_articles(
 # Step 6: enrich and score
 
 
-def enrich(
-    pairs_df: pl.DataFrame,
+def candidate_dois(row: dict[str, Any]) -> list[str]:
+    """Return the DOIs to look up in OpenAlex: the preprint's, then the published article's."""
+    return [row["doi"], *([row["published_doi"]] if row["published_doi"] else [])]
+
+
+def enrich_and_score(
+    pairs: pl.DataFrame,
     github_tokens_file: str,
     open_alex_tokens_file: str,
     cache_dir: Path,
-) -> tuple[
-    pl.DataFrame,
-    dict[PairKey, binary_article_repo_em.InferenceReadyArticleRepositoryPair],
-    list[types.ErrorResult],
-]:
-    """Fetch OpenAlex and GitHub data per pair and build ARMM inputs."""
-    cache_path = Path(cache_dir)
-    pair_rows = pairs_df.to_dicts()
-
-    articles = utils.fetch_articles(
-        sorted({row["doi"] for row in pair_rows}),
-        open_alex_tokens_file,
-        cache_path,
+) -> tuple[pl.DataFrame, list[types.ErrorResult]]:
+    """Enrich the pairs through OpenAlex and GitHub and score them with the ARMM."""
+    enrichment = utils.enrich_pairs(
+        pairs,
         SOURCE_NAME,
-    )
-    retry_dois = sorted(
-        {
-            row["published_doi"]
-            for row in pair_rows
-            if row["published_doi"] and isinstance(articles[row["doi"]], types.ErrorResult)
-        }
-    )
-    published_articles = (
-        utils.fetch_articles(retry_dois, open_alex_tokens_file, cache_path, SOURCE_NAME)
-        if retry_dois
-        else {}
-    )
-    repos = utils.fetch_repos(
-        sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
         github_tokens_file,
-        cache_path,
-        SOURCE_NAME,
+        open_alex_tokens_file,
+        cache_dir,
+        candidate_dois=candidate_dois,
     )
-
-    errors: dict[PairKey, types.ErrorResult] = {}
-    armm_inputs: dict[PairKey, binary_article_repo_em.InferenceReadyArticleRepositoryPair] = {}
-    enriched: dict[PairKey, dict[str, Any]] = {}
-    doi_used: dict[PairKey, str] = {}
-    for row in pair_rows:
-        key = (row["doi"], row["repo_identifier"])
-        article_result = articles[row["doi"]]
-        doi_used[key] = "preprint"
-        if isinstance(article_result, types.ErrorResult) and row["published_doi"]:
-            retry = published_articles.get(row["published_doi"])
-            if retry is not None and not isinstance(retry, types.ErrorResult):
-                article_result = retry
-                doi_used[key] = "published"
-        repo_result = repos[row["repo_identifier"]]
-        if isinstance(article_result, types.ErrorResult):
-            errors[key] = article_result
-        elif isinstance(repo_result, types.ErrorResult):
-            errors[key] = repo_result
-        else:
-            built = utils.build_model_inputs(key, article_result, repo_result, SOURCE_NAME)
-            if isinstance(built, types.ErrorResult):
-                errors[key] = built
-            else:
-                armm_inputs[key] = built.armm
-                enriched[key] = built.fields
-    print(f"Enriched ok: {len(enriched)}; enrichment errors: {len(errors)}")
-
-    rows: list[dict[str, Any]] = []
-    for row in pair_rows:
-        key = (row["doi"], row["repo_identifier"])
-        error = errors.get(key)
-        rows.append(
-            {
-                **row,
-                "enrichment_ok": key in enriched,
-                "error_step": error.step if error else None,
-                "openalex_doi_used": doi_used[key],
-                **enriched.get(key, {}),
-            }
-        )
-    return pl.DataFrame(rows, infer_schema_length=None), armm_inputs, list(errors.values())
-
-
-def score(
-    armm_inputs: dict[PairKey, binary_article_repo_em.InferenceReadyArticleRepositoryPair],
-    use_coiled: bool = False,
-) -> dict[PairKey, dict[str, Any]]:
-    """Score pairs with the ARMM; key -> label, confidence, model_name, model_version."""
-    if not armm_inputs:
-        return {}
-    return utils.score_pairs(armm_inputs, {}, use_coiled)["armm"]
+    texts = {key: utils.armm_input_text(p) for key, p in enrichment.armm_inputs.items()}
+    return utils.add_armm_columns(enrichment.table, utils.score_armm(texts)), enrichment.errors
 
 
 ###############################################################################
-# Step 7: primary and alternate DOIs, and the annotation sheet
-
-
-def primary_and_alternate_doi(
-    preprint_doi: str, published_doi: str | None
-) -> tuple[str, str | None]:
-    """Return (primary, alternate): the published DOI leads when there is one."""
-    if published_doi:
-        return published_doi, preprint_doi
-    return preprint_doi, None
+# Step 7: the annotation sheet
 
 
 def make_annotation_sheet(
@@ -567,33 +426,26 @@ def make_annotation_sheet(
     review_dir: str = "../rs-graph-medrxiv/review",
 ) -> pl.DataFrame:
     """Write Eva's link-location sheet for matched pairs; return taken and pool counts."""
-    has_published_doi = pl.col("published_doi").is_not_null()
-    pairs = (
-        pl.read_parquet(scored_path)
-        .filter(pl.col("armm_label") == "match")
-        .with_columns(
-            pl.col("key").alias("article_id"),
-            pl.when(has_published_doi)
-            .then(pl.col("published_doi"))
-            .otherwise(pl.col("doi"))
-            .alias("primary_doi"),
-            pl.when(has_published_doi).then(pl.col("doi")).alias("alternate_doi"),
-            ("https://www.medrxiv.org/content/" + pl.col("doi")).alias("article_url"),
-        )
+    matched = pl.read_parquet(scored_path).filter(
+        pl.col("enrichment_ok") & (pl.col("armm_label") == "match")
+    )
+    pairs = utils.drop_pairs_already_in_rs_graph(
+        utils.add_primary_and_alternate_dois(matched)
+    ).with_columns(
+        pl.col("key").alias("article_id"),
+        ("https://www.medrxiv.org/content/" + pl.col("doi")).alias("article_url"),
     )
     hits = pl.read_parquet(hits_path).rename({"key": "article_id"})
-    return annotation_sheet.write_annotation_sheet(
-        pairs, hits, "medrxiv", Path(review_dir), jats.AVAILABILITY_SECTIONS
-    )
+    return annotation_sheet.write_annotation_sheet(pairs, hits, "medrxiv", Path(review_dir))
 
 
 ###############################################################################
+# Step 8: the dataset
 
 
 def get_dataset(
     sample_size: int = DEFAULT_SAMPLE_SIZE,
     seed: int = DEFAULT_SEED,
-    use_coiled: bool = False,
     github_tokens_file: str = ".github-tokens.yml",
     open_alex_tokens_file: str = ".open-alex-tokens.yml",
     cache_dir: str | None = None,
@@ -607,32 +459,27 @@ def get_dataset(
     articles, hits = scan(objects, cache_path, workers, scan_limit, seed)
     articles, hits = dedupe_versions(articles, hits)
     pairs, _ = sample_articles(articles, hits, None, sample_size, seed, cache_path)
-    enriched, armm_inputs, errors = enrich(
+    scored, errors = enrich_and_score(
         pairs, github_tokens_file, open_alex_tokens_file, cache_path
     )
-    scores = score(armm_inputs, use_coiled)
 
     results = [
         types.BasicRepositoryDocumentPair(
             source=SOURCE_NAME,
             repo_url=row["repo_url"],
-            paper_doi=dois[0],
+            paper_doi=row["primary_doi"],
             paper_extra_data={
-                "primary_doi": dois[0],
-                "alternate_doi": dois[1],
+                "primary_doi": row["primary_doi"],
+                "alternate_doi": row["alternate_doi"],
                 "medrxiv_preprint_doi": row["doi"],
-                "armm_confidence": scores[key]["confidence"],
-                "armm_model_name": scores[key]["model_name"],
-                "armm_model_version": scores[key]["model_version"],
+                "armm_confidence": row["armm_confidence"],
+                "armm_model_name": row["armm_model_name"],
+                "armm_model_version": row["armm_model_version"],
                 "medrxiv_published_doi": row["published_doi"],
                 "meca_key": row["key"],
             },
         )
-        for row in enriched.to_dicts()
-        if (key := (row["doi"], row["repo_identifier"])) in scores
-        and scores[key]["label"] == "match"
-        and scores[key]["confidence"] >= utils.ARMM_THRESHOLD
-        and (dois := primary_and_alternate_doi(row["doi"], row["published_doi"]))
+        for row in scored.filter(pl.col("pass_09994")).to_dicts()
     ]
     print(f"Total matched at >= {utils.ARMM_THRESHOLD}: {len(results)}")
     print(f"Total errored: {len(errors)}")

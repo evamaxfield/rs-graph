@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import random
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import polars as pl
 import requests
@@ -24,18 +25,18 @@ from tqdm import tqdm
 from ... import types
 from . import annotation_sheet, jats, utils
 
-if TYPE_CHECKING:
-    from sci_soft_models import binary_article_repo_em, dev_author_em
-
 ###############################################################################
 
+# Stays "pmc-github": it labels rows in the RS-Graph database and the saved files
 SOURCE_NAME = "pmc-github"
 DEFAULT_SAMPLE_SIZE = 1000
-DEFAULT_SEED = 20261221
+DEFAULT_SEED = utils.DEFAULT_SEED
 DEFAULT_SCAN_SIZE = 30000
 DEFAULT_CACHE_DIR = "cache"
 S3_BASE_URL = "https://pmc-oa-opendata.s3.amazonaws.com"
 FETCH_WORKERS = 16
+IDCONV_URL = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
+IDCONV_BATCH_SIZE = 100
 
 PairKey = utils.PairKey
 YEAR_PATTERN = re.compile(r"\b(?:19|20)\d{2}\b")
@@ -88,13 +89,13 @@ def fetch_xml(version: str, cache_dir: Path) -> bytes | None:
     json_path = xml_dir / f"{version}.json"
 
     if not json_path.exists():
-        record = utils.get(f"{S3_BASE_URL}/{version}/{version}.json")
+        record = utils.http_get(f"{S3_BASE_URL}/{version}/{version}.json")
         if record is not None:
             json_path.write_bytes(record.content)
 
     if xml_path.exists():
         return gzip.decompress(xml_path.read_bytes())
-    response = utils.get(f"{S3_BASE_URL}/{version}/{version}.xml")
+    response = utils.http_get(f"{S3_BASE_URL}/{version}/{version}.xml")
     if response is None:
         return None
     utils.write_atomic(xml_path, gzip.compress(response.content))
@@ -191,7 +192,7 @@ def scan(
 
 
 ###############################################################################
-# Step 4: sample articles, group links into (DOI, repository) pairs, drop known pairs
+# Step 4: sample articles and group links into (DOI, repository) pairs
 
 
 def sample_articles(
@@ -200,7 +201,7 @@ def sample_articles(
     sample_size: int = DEFAULT_SAMPLE_SIZE,
     seed: int = DEFAULT_SEED,
 ) -> tuple[pl.DataFrame, dict[str, int]]:
-    """Sample articles with a parsed repo and return one row per new (doi, repo) pair."""
+    """Sample articles with a parsed repo and return one row per (doi, repo) pair."""
     ok_hits = hits_df.filter(pl.col("parse_status") == "ok")
     eligible = articles_df.filter(
         pl.col("fetch_ok") & pl.col("pmcid").is_in(ok_hits["pmcid"].implode())
@@ -224,194 +225,29 @@ def sample_articles(
             pl.col("section").unique().sort().alias("sections"),
             pl.len().alias("n_mentions"),
             pl.col("context").alias("contexts"),
-            pl.col("section")
-            .is_in(list(jats.AVAILABILITY_SECTIONS))
-            .any()
-            .alias("in_availability_statement"),
         )
         .with_columns(("https://github.com/" + pl.col("repo_identifier")).alias("repo_url"))
     )
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
 
-    kept = utils.drop_pairs_already_in_rs_graph(pairs)
     stats = {
         "eligible_articles": len(eligible),
         "sampled_articles": len(sampled),
         "articles_no_doi": no_doi,
         "candidate_pairs": len(pairs),
-        "dropped_existing": len(pairs) - len(kept),
     }
-    return kept, stats
+    return pairs, stats
 
 
 ###############################################################################
-# Step 5: enrich through OpenAlex and GitHub, score with the ARMM
-
-
-def run_sample(
-    inventory_versions_file: str,
-    sample_size: int = DEFAULT_SAMPLE_SIZE,
-    scan_size: int = DEFAULT_SCAN_SIZE,
-    seed: int = DEFAULT_SEED,
-    use_coiled: bool = False,
-    github_tokens_file: str = ".github-tokens.yml",
-    open_alex_tokens_file: str = ".open-alex-tokens.yml",
-    cache_dir: str | None = None,
-    coiled_region: str = "us-west-2",
-    stats: dict[str, int] | None = None,
-) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, list[types.ErrorResult]]:
-    """Run scan, sample, dedup, enrich and score; return pairs, articles, hits and errors."""
-    cache_path = Path(cache_dir) if cache_dir else Path("cache")
-    articles_df, hits_df = scan(inventory_versions_file, cache_path, scan_size, seed)
-    pairs, sample_stats = sample_articles(articles_df, hits_df, sample_size, seed)
-    if stats is not None:
-        stats.update(sample_stats)
-    pair_rows = pairs.to_dicts()
-
-    articles = utils.fetch_articles(
-        sorted({row["doi"] for row in pair_rows}),
-        open_alex_tokens_file,
-        cache_path,
-        SOURCE_NAME,
-    )
-    repos = utils.fetch_repos(
-        sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
-        github_tokens_file,
-        cache_path,
-        SOURCE_NAME,
-    )
-
-    errors: dict[PairKey, types.ErrorResult] = {}
-    armm_inputs: dict[PairKey, binary_article_repo_em.InferenceReadyArticleRepositoryPair] = {}
-    adamm_inputs: dict[PairKey, tuple[list[dev_author_em.DeveloperDetails], list[str]]] = {}
-    enriched: dict[PairKey, dict[str, Any]] = {}
-    for row in pair_rows:
-        key = (row["doi"], row["repo_identifier"])
-        article_result = articles[row["doi"]]
-        repo_result = repos[row["repo_identifier"]]
-        if isinstance(article_result, types.ErrorResult):
-            errors[key] = article_result
-        elif isinstance(repo_result, types.ErrorResult):
-            errors[key] = repo_result
-        else:
-            built = utils.build_model_inputs(
-                key, article_result, repo_result, SOURCE_NAME, with_adamm=True
-            )
-            if isinstance(built, types.ErrorResult):
-                errors[key] = built
-            else:
-                armm_inputs[key] = built.armm
-                if built.adamm is not None:
-                    adamm_inputs[key] = built.adamm
-                enriched[key] = built.fields
-    print(f"Enriched ok: {len(enriched)}; enrichment errors: {len(errors)}")
-
-    scores: dict[str, dict[PairKey, dict[str, Any]]] = {"armm": {}, "adamm": {}}
-    if armm_inputs:
-        scores = utils.score_pairs(armm_inputs, adamm_inputs, use_coiled, coiled_region)
-
-    rows: list[dict[str, Any]] = []
-    for row in pair_rows:
-        key = (row["doi"], row["repo_identifier"])
-        out: dict[str, Any] = {**row}
-        error = errors.get(key)
-        out["enrichment_ok"] = key in enriched
-        out["error_step"] = error.step if error else None
-        out.update(enriched.get(key, {}))
-
-        armm = scores["armm"].get(key)
-        adamm = scores["adamm"].get(key)
-        confidence = armm["confidence"] if armm else None
-        adamm_max = adamm["max_confidence"] if adamm else None
-        out.update(
-            {
-                "armm_label": armm["label"] if armm else None,
-                "armm_confidence": confidence,
-                "armm_model_name": armm["model_name"] if armm else None,
-                "armm_model_version": armm["model_version"] if armm else None,
-                "adamm_max_confidence": adamm_max,
-                "adamm_any_match_097": (
-                    adamm_max is not None and adamm_max >= utils.ADAMM_MATCH_THRESHOLD
-                    if adamm
-                    else None
-                ),
-                "pass_09994": confidence is not None and confidence >= utils.ARMM_THRESHOLD,
-            }
-        )
-        rows.append(out)
-
-    scored = pl.DataFrame(rows, infer_schema_length=None)
-    return scored, articles_df, hits_df, list(errors.values())
-
-
-###############################################################################
-# Step 6: the dataset
-
-
-def get_dataset(
-    inventory_versions_file: str = "cache/all_versions.txt",
-    sample_size: int = DEFAULT_SAMPLE_SIZE,
-    scan_size: int = DEFAULT_SCAN_SIZE,
-    seed: int = DEFAULT_SEED,
-    use_coiled: bool = False,
-    github_tokens_file: str = ".github-tokens.yml",
-    open_alex_tokens_file: str = ".open-alex-tokens.yml",
-    cache_dir: str | None = None,
-    **kwargs: Any,
-) -> types.SuccessAndErroredResultsLists[types.BasicRepositoryDocumentPair]:
-    """Return every sampled pair the ARMM matches at confidence >= 0.9994."""
-    scored, _, _, errors = run_sample(
-        inventory_versions_file=inventory_versions_file,
-        sample_size=sample_size,
-        scan_size=scan_size,
-        seed=seed,
-        use_coiled=use_coiled,
-        github_tokens_file=github_tokens_file,
-        open_alex_tokens_file=open_alex_tokens_file,
-        cache_dir=cache_dir,
-    )
-
-    matched = scored.filter(
-        (pl.col("armm_label") == "match") & (pl.col("armm_confidence") >= utils.ARMM_THRESHOLD)
-    )
-    matched = add_primary_and_alternate_dois(matched, Path(cache_dir) if cache_dir else None)
-    pairs = [
-        types.BasicRepositoryDocumentPair(
-            source=SOURCE_NAME,
-            repo_url=row["repo_url"],
-            paper_doi=row["primary_doi"],
-            paper_extra_data={
-                "alternate_doi": row["alternate_doi"],
-                "armm_confidence": row["armm_confidence"],
-                "armm_model_name": row["armm_model_name"],
-                "armm_model_version": row["armm_model_version"],
-                "pmcid": row["pmcid"],
-            },
-        )
-        for row in matched.to_dicts()
-    ]
-    print(f"Total matched at >= {utils.ARMM_THRESHOLD}: {len(pairs)}")
-    print(f"Total errored: {len(errors)}")
-
-    return types.SuccessAndErroredResultsLists(
-        successful_results=pairs,
-        errored_results=errors,
-    )
-
-
-###############################################################################
-# Published DOIs for PMC preprint records
-
-
-IDCONV_URL = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
-IDCONV_BATCH_SIZE = 100
+# Primary and alternate DOIs: PMC preprint records point to the published article
 
 
 def _published_article_refs(root: jats.Element) -> list[tuple[str, str]]:
     """Return (id type, id) for each published-article link in a PMC preprint record."""
     refs: list[tuple[str, str]] = []
     for el in root.iter():
-        if jats.local(el) != "related-article":
+        if jats.tag_name(el) != "related-article":
             continue
         if el.get("related-article-type") != "published-article":
             continue
@@ -431,7 +267,7 @@ def _idconv(pmcids: list[str]) -> dict[str, str | None]:
     found: dict[str, str | None] = dict.fromkeys(pmcids)
     for start in range(0, len(pmcids), IDCONV_BATCH_SIZE):
         batch = pmcids[start : start + IDCONV_BATCH_SIZE]
-        response = utils.get(
+        response = utils.http_get(
             IDCONV_URL, params={"ids": ",".join(batch), "idtype": "pmcid", "format": "json"}
         )
         assert response is not None
@@ -486,7 +322,7 @@ def add_primary_and_alternate_dois(
     cache_dir: Path | None = None,
     open_alex_tokens_file: str = ".open-alex-tokens.yml",
 ) -> pl.DataFrame:
-    """Add primary_doi (published DOI for PMC preprint records) and alternate_doi."""
+    """Add primary_doi (published DOI for PMC preprint records) and alternate_doi (PMC DOI)."""
     cache_path = cache_dir or Path(DEFAULT_CACHE_DIR)
     refs: dict[str, list[tuple[str, str]]] = {}
     for pmcid in pairs["pmcid"].unique().to_list():
@@ -511,15 +347,104 @@ def add_primary_and_alternate_dois(
         .replace_strict(published, default=None, return_dtype=pl.String)
         .alias("published_doi")
     )
-    has_published = pl.col("published_doi").is_not_null() & (
-        pl.col("published_doi") != pl.col("doi")
+    return utils.add_primary_and_alternate_dois(with_published)
+
+
+###############################################################################
+# Step 5: enrich through OpenAlex and GitHub
+
+
+def run_sample(
+    inventory_versions_file: str,
+    sample_size: int = DEFAULT_SAMPLE_SIZE,
+    scan_size: int = DEFAULT_SCAN_SIZE,
+    seed: int = DEFAULT_SEED,
+    use_coiled: bool = False,
+    github_tokens_file: str = ".github-tokens.yml",
+    open_alex_tokens_file: str = ".open-alex-tokens.yml",
+    cache_dir: str | None = None,
+    coiled_region: str = "us-west-2",
+    stats: dict[str, int] | None = None,
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, list[types.ErrorResult]]:
+    """Run scan, sample, dedup, enrich and score; return pairs, articles, hits and errors."""
+    cache_path = Path(cache_dir) if cache_dir else Path(DEFAULT_CACHE_DIR)
+    articles_df, hits_df = scan(inventory_versions_file, cache_path, scan_size, seed)
+    pairs, sample_stats = sample_articles(articles_df, hits_df, sample_size, seed)
+    pairs = add_primary_and_alternate_dois(pairs, cache_path, open_alex_tokens_file)
+    new_pairs = utils.drop_pairs_already_in_rs_graph(pairs)
+    if stats is not None:
+        stats.update(sample_stats, dropped_existing=len(pairs) - len(new_pairs))
+
+    enrichment = utils.enrich_pairs(
+        new_pairs,
+        SOURCE_NAME,
+        github_tokens_file,
+        open_alex_tokens_file,
+        cache_path,
+        with_adamm=True,
     )
-    return with_published.with_columns(
-        pl.when(has_published)
-        .then(pl.col("published_doi"))
-        .otherwise(pl.col("doi"))
-        .alias("primary_doi"),
-        pl.when(has_published).then(pl.col("doi")).otherwise(None).alias("alternate_doi"),
+    scored = enrichment.table
+    if enrichment.armm_inputs:
+        armm_scores, adamm_scores = score(
+            enrichment.armm_inputs, enrichment.adamm_inputs, use_coiled, coiled_region
+        )
+        scored = add_adamm_columns(utils.add_armm_columns(scored, armm_scores), adamm_scores)
+    return scored, articles_df, hits_df, enrichment.errors
+
+
+###############################################################################
+# Step 6: score with the ARMM and ADAMM
+
+
+def _score_locally(
+    armm_texts: dict[PairKey, str],
+    adamm_inputs: dict[PairKey, Any],
+) -> tuple[dict[PairKey, tuple[str, float]], dict[PairKey, dict[str, Any]]]:
+    return utils.score_armm(armm_texts), utils.score_adamm(adamm_inputs)
+
+
+def score(
+    armm_inputs: dict[PairKey, Any],
+    adamm_inputs: dict[PairKey, Any],
+    use_coiled: bool,
+    coiled_region: str,
+) -> tuple[dict[PairKey, tuple[str, float]], dict[PairKey, dict[str, Any]]]:
+    """Score every pair with the ARMM and ADAMM, in this process or on one Coiled GPU worker."""
+    armm_texts = {key: utils.armm_input_text(pair) for key, pair in armm_inputs.items()}
+    if not use_coiled:
+        return _score_locally(armm_texts, adamm_inputs)
+
+    import coiled
+
+    environ = {"HF_TOKEN": os.environ["HF_TOKEN"]} if os.environ.get("HF_TOKEN") else None
+    remote_score = coiled.function(
+        vm_type="g4dn.xlarge",
+        n_workers=1,
+        spot_policy="spot_with_fallback",
+        idle_timeout="30 minutes",
+        keepalive="2m",
+        region=coiled_region,
+        environ=environ,
+        name="armm-inferred-scoring",
+    )(_score_locally)
+    try:
+        return remote_score(armm_texts, adamm_inputs)
+    finally:
+        # Stop the cluster now instead of waiting for the idle timeout
+        remote_score.cluster.close()
+
+
+def add_adamm_columns(
+    scored: pl.DataFrame, adamm_scores: dict[PairKey, dict[str, Any]]
+) -> pl.DataFrame:
+    """Add each pair's best author-developer match confidence and whether it passes 0.97."""
+    best = {key: score["max_confidence"] for key, score in adamm_scores.items()}
+    return utils.add_column_by_pair(
+        scored, "adamm_max_confidence", best, pl.Float64
+    ).with_columns(
+        (pl.col("adamm_max_confidence") >= utils.ADAMM_MATCH_THRESHOLD)
+        .fill_null(False)
+        .alias("adamm_any_match_097")
     )
 
 
@@ -537,11 +462,61 @@ def make_annotation_sheet(
     matched = pl.read_parquet(scored_path).filter(
         pl.col("enrichment_ok") & (pl.col("armm_label") == "match")
     )
-    pairs = add_primary_and_alternate_dois(matched, Path(cache_dir)).with_columns(
+    pairs = utils.drop_pairs_already_in_rs_graph(
+        add_primary_and_alternate_dois(matched, Path(cache_dir))
+    ).with_columns(
         pl.col("pmcid").alias("article_id"),
         ("https://pmc.ncbi.nlm.nih.gov/articles/" + pl.col("pmcid") + "/").alias("article_url"),
     )
     hits = pl.read_parquet(hits_path).rename({"pmcid": "article_id"})
-    return annotation_sheet.write_annotation_sheet(
-        pairs, hits, "pmc", Path(review_dir), jats.AVAILABILITY_SECTIONS
+    return annotation_sheet.write_annotation_sheet(pairs, hits, "pmc", Path(review_dir))
+
+
+###############################################################################
+# Step 8: the dataset
+
+
+def get_dataset(
+    inventory_versions_file: str = "cache/all_versions.txt",
+    sample_size: int = DEFAULT_SAMPLE_SIZE,
+    scan_size: int = DEFAULT_SCAN_SIZE,
+    seed: int = DEFAULT_SEED,
+    use_coiled: bool = False,
+    github_tokens_file: str = ".github-tokens.yml",
+    open_alex_tokens_file: str = ".open-alex-tokens.yml",
+    cache_dir: str | None = None,
+    **kwargs: Any,
+) -> types.SuccessAndErroredResultsLists[types.BasicRepositoryDocumentPair]:
+    """Return every sampled pair the ARMM matches at confidence >= 0.9994."""
+    scored, _, _, errors = run_sample(
+        inventory_versions_file=inventory_versions_file,
+        sample_size=sample_size,
+        scan_size=scan_size,
+        seed=seed,
+        use_coiled=use_coiled,
+        github_tokens_file=github_tokens_file,
+        open_alex_tokens_file=open_alex_tokens_file,
+        cache_dir=cache_dir,
+    )
+    pairs = [
+        types.BasicRepositoryDocumentPair(
+            source=SOURCE_NAME,
+            repo_url=row["repo_url"],
+            paper_doi=row["primary_doi"],
+            paper_extra_data={
+                "alternate_doi": row["alternate_doi"],
+                "armm_confidence": row["armm_confidence"],
+                "armm_model_name": row["armm_model_name"],
+                "armm_model_version": row["armm_model_version"],
+                "pmcid": row["pmcid"],
+            },
+        )
+        for row in scored.filter(pl.col("pass_09994")).to_dicts()
+    ]
+    print(f"Total matched at >= {utils.ARMM_THRESHOLD}: {len(pairs)}")
+    print(f"Total errored: {len(errors)}")
+
+    return types.SuccessAndErroredResultsLists(
+        successful_results=pairs,
+        errored_results=errors,
     )
