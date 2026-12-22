@@ -1,156 +1,142 @@
-"""The blind annotation sheet: matched pairs just below the ARMM threshold, by link location."""
+"""The blind annotation sheet: 50 matched pairs per source just below the ARMM threshold.
+
+Pairs come from results rows with `status == "scored"`, `armm_label == "match"` and
+confidence in [0.95, 0.9994). The draw takes 17 from [0.95, 0.99), 17 from [0.99, 0.999) and 16
+from [0.999, 0.9994), with seed 20261222 over rows sorted by (article_id, repo_identifier). A
+short sub-band is taken whole, with no top-up. Rows are then shuffled once, so the sheet holds
+no band hint.
+
+Sheet columns, the same in every source's sheet and in the combined sheet:
+`example_id, source, primary_doi, alternate_doi, doi_url, article_url, title, year, repo_url,
+original_link_url, link_context, label, notes`.
+- `example_id` is `<source>-` plus the first 10 hex characters of
+  `sha1("<source>|<article_id>|<repo_identifier>")`: unique, deterministic, and the same on
+  every rerun and in every sheet, so annotation tools can key several annotators' labels on it.
+- `original_link_url` and `link_context` are the pair's first raw link and its context, with
+  whitespace collapsed and cut to 300 characters.
+- `label` and `notes` are empty.
+
+Key columns: `example_id, source, sub_band, armm_confidence, article_id, repo_identifier`.
+"""
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import polars as pl
 
-from .utils import ARMM_THRESHOLD
+from . import pipeline
 
 ###############################################################################
 
-ANNOTATION_SEED = 20261222
-# (name, low, high, rows): each location draws 40 rows from confidence in [low, high)
+SEED = pipeline.DEFAULT_SEED
+# (name, low, high, rows): each draws `rows` rows from confidence in [low, high)
 SUB_BANDS = [
-    ("0.95-0.99", 0.95, 0.99, 14),
-    ("0.99-0.999", 0.99, 0.999, 13),
-    ("0.999-0.9994", 0.999, ARMM_THRESHOLD, 13),
+    ("0.95-0.99", 0.95, 0.99, 17),
+    ("0.99-0.999", 0.99, 0.999, 17),
+    ("0.999-0.9994", 0.999, pipeline.ARMM_THRESHOLD, 16),
 ]
-# Best location first; a pair takes the best location any of its links has
-AVAILABILITY = "availability"
-REFERENCE_LIST = "reference_list"
-LINK_LOCATIONS = (AVAILABILITY, "body", REFERENCE_LIST)
-# Every section name a source gives to an availability statement or data-links field
-AVAILABILITY_SECTIONS = (
-    "availability_statement",
-    "code_availability",
-    "data_availability",
-    "osf_data_links_field",
-    "submission_data_links",
-)
+FORWARD_SOURCES = ("pmc", "arxiv", "biorxiv", "medrxiv", "psyarxiv", "europepmc")
 SHEET_CONTEXT_CHARS = 300
-PAIR_COLUMNS = [
-    "article_id",
+SHEET_COLUMNS = [
+    "example_id",
+    "source",
     "primary_doi",
     "alternate_doi",
+    "doi_url",
     "article_url",
-    "openalex_title",
-    "publication_date",
-    "repo_identifier",
+    "title",
+    "year",
     "repo_url",
-    "sections",
+    "original_link_url",
+    "link_context",
+    "label",
+    "notes",
+]
+KEY_COLUMNS = [
+    "example_id",
+    "source",
+    "sub_band",
     "armm_confidence",
+    "article_id",
+    "repo_identifier",
 ]
 
-###############################################################################
+
+def example_id(source: str, article_id: str, repo_identifier: str) -> str:
+    """Return the deterministic ID of one pair."""
+    digest = hashlib.sha1(f"{source}|{article_id}|{repo_identifier}".encode()).hexdigest()
+    return f"{source}-{digest[:10]}"
 
 
-def _best_link_per_pair(hits: pl.DataFrame) -> pl.DataFrame:
-    """Return each pair's first link in its best location: link_location, url and context."""
-    # Body is every section that is neither an availability statement nor the reference list
-    location = (
-        pl.when(pl.col("section").is_in(AVAILABILITY_SECTIONS))
-        .then(pl.lit(AVAILABILITY))
-        .when(pl.col("section") == REFERENCE_LIST)
-        .then(pl.lit(REFERENCE_LIST))
-        .otherwise(pl.lit("body"))
-    )
-    return (
-        hits.filter(pl.col("parse_status") == "ok")
-        .with_columns(
-            location.alias("link_location"),
-            location.replace_strict(LINK_LOCATIONS, range(len(LINK_LOCATIONS))).alias("rank"),
-        )
-        .sort("rank", maintain_order=True)
-        .unique(["article_id", "repo_identifier"], keep="first", maintain_order=True)
-        .select("article_id", "repo_identifier", "link_location", "url", "context")
-    )
-
-
-def _draw_pairs(pairs: pl.DataFrame, seed: int) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Draw each location's sub-bands (short ones whole); return the draw and its counts."""
-    drawn: list[pl.DataFrame] = []
-    counts: list[dict[str, str | int]] = []
-    for location in LINK_LOCATIONS:
-        in_location = pairs.filter(pl.col("link_location") == location)
-        for band, low, high, n_rows in SUB_BANDS:
-            pool = in_location.filter(pl.col("armm_confidence").is_between(low, high, "left"))
-            taken = pool.sample(n=min(n_rows, pool.height), seed=seed)
-            drawn.append(taken.with_columns(pl.lit(band).alias("band")))
-            counts.append(
-                {
-                    "link_location": location,
-                    "band": band,
-                    "taken": taken.height,
-                    "pool": pool.height,
-                }
-            )
-    return pl.concat(drawn), pl.DataFrame(counts)
+def review_dir(data_folder: str) -> Path:
+    """Return the review folder of a source's data folder."""
+    return pipeline.DATA_ROOT / data_folder / "review"
 
 
 def write_annotation_sheet(
-    pairs: pl.DataFrame,
-    hits: pl.DataFrame,
-    source: str,
-    review_dir: Path,
-    seed: int = ANNOTATION_SEED,
+    results: pl.DataFrame, source: str, out_dir: Path, seed: int = SEED
 ) -> pl.DataFrame:
-    """Write the sheet and its key to `review_dir`; return taken and pool counts per sub-band.
-
-    `pairs` has one row per matched pair: article_id, primary_doi, alternate_doi, article_url,
-    openalex_title, publication_date, repo_identifier, repo_url, sections and armm_confidence.
-    `hits` has one row per link: article_id, repo_identifier, section, url, context and
-    parse_status. A pair's location, link and context all come from its hits.
-    """
-    sheet_path = review_dir / f"eva-annotation-{source}-link-locations.csv"
-    key_path = review_dir / f"eva-annotation-{source}-link-locations-key.csv"
+    """Write the sheet and its key to `out_dir`; return taken and pool counts per sub-band."""
+    sheet_path = out_dir / f"eva-annotation-{source}-armm-inferred-50.csv"
+    key_path = out_dir / f"eva-annotation-{source}-armm-inferred-50-key.csv"
     if sheet_path.exists() or key_path.exists():
         raise FileExistsError(f"Refusing to overwrite {sheet_path} or {key_path}")
 
-    # Sort first so the same seed always draws the same rows
-    pairs = (
-        pairs.select(PAIR_COLUMNS)
-        .sort("article_id", "repo_identifier")
-        .join(_best_link_per_pair(hits), on=["article_id", "repo_identifier"])
-    )
-    drawn, counts = _draw_pairs(pairs, seed)
+    matched = results.filter(
+        (pl.col("status") == "scored") & (pl.col("armm_label") == "match")
+    ).sort("article_id", "repo_identifier")
+    drawn: list[pl.DataFrame] = []
+    counts: list[dict[str, str | int]] = []
+    for band, low, high, n_rows in SUB_BANDS:
+        pool = matched.filter(pl.col("armm_confidence").is_between(low, high, "left"))
+        taken = pool.sample(n=min(n_rows, pool.height), seed=seed)
+        drawn.append(taken.with_columns(pl.lit(band).alias("sub_band")))
+        counts.append(
+            {"source": source, "band": band, "taken": taken.height, "pool": pool.height}
+        )
 
-    # One shuffle hides the band and the location order; ids are numbered after it
-    drawn = (
-        drawn.sample(fraction=1.0, seed=seed, shuffle=True)
-        .with_row_index("row", offset=1)
+    pairs = (
+        pl.concat(drawn)
+        .sample(fraction=1.0, seed=seed, shuffle=True)
         .with_columns(
-            (pl.lit(f"{source}-") + pl.col("row").cast(pl.String).str.zfill(3)).alias("pair_id")
+            pl.struct("source", "article_id", "repo_identifier")
+            .map_elements(
+                lambda p: example_id(p["source"], p["article_id"], p["repo_identifier"]),
+                return_dtype=pl.String,
+            )
+            .alias("example_id")
         )
     )
-    sheet = drawn.select(
-        "pair_id",
-        "link_location",
+    sheet = pairs.select(
+        "example_id",
+        "source",
         "primary_doi",
         "alternate_doi",
         ("https://doi.org/" + pl.col("primary_doi")).alias("doi_url"),
         "article_url",
-        pl.col("openalex_title").alias("title"),
-        pl.col("publication_date").cast(pl.String).str.slice(0, 4).alias("year"),
+        "title",
+        pl.col("publication_year").cast(pl.String).alias("year"),
         "repo_url",
-        pl.col("url").alias("original_link_url"),
-        pl.col("sections").list.join("; ").alias("link_sections"),
-        pl.col("context")
+        pl.col("raw_urls").list.first().alias("original_link_url"),
+        pl.col("contexts")
+        .list.first()
         .str.replace_all(r"\s+", " ")
         .str.slice(0, SHEET_CONTEXT_CHARS)
         .alias("link_context"),
         pl.lit("").alias("label"),
         pl.lit("").alias("notes"),
     )
-    review_dir.mkdir(parents=True, exist_ok=True)
+    assert sheet.columns == SHEET_COLUMNS and sheet["example_id"].is_unique().all()
+    out_dir.mkdir(parents=True, exist_ok=True)
     sheet.write_csv(sheet_path)
-    drawn.select(
-        "pair_id",
-        "link_location",
-        "band",
-        pl.col("armm_confidence").alias("confidence"),
+    pairs.select(
+        "example_id",
+        "source",
+        "sub_band",
+        "armm_confidence",
         "article_id",
         "repo_identifier",
     ).write_csv(key_path)
-    return counts
+    return pl.DataFrame(counts)

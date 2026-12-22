@@ -230,6 +230,49 @@ def get_updated_doi_from_semantic_scholar(
         ) from e
 
 
+SEMANTIC_SCHOLAR_BATCH_SIZE = 500
+
+
+def get_semantic_scholar_papers_batch(
+    ids: list[str],
+    api_key: str | None = None,
+    raise_on_error: bool = False,
+) -> list[dict[str, Any] | None]:
+    """Look up Semantic Scholar papers (`DOI:...`, `ARXIV:...`) in batches of 500.
+
+    Returns one entry per ID, in order: the paper's `externalIds` object, or None when the paper
+    is not found. A failed batch gives None for each of its IDs unless `raise_on_error` is set.
+    """
+    results: list[dict[str, Any] | None] = []
+    for chunk_start in range(0, len(ids), SEMANTIC_SCHOLAR_BATCH_SIZE):
+        chunk = ids[chunk_start : chunk_start + SEMANTIC_SCHOLAR_BATCH_SIZE]
+        headers: dict[str, str] = {}
+        if api_key:
+            headers["x-api-key"] = api_key
+        try:
+            response = requests.post(
+                "https://api.semanticscholar.org/graph/v1/paper/batch",
+                headers=headers,
+                params={"fields": "externalIds"},
+                json={"ids": chunk},
+                timeout=30,
+            )
+            # Rate limit: one sleep per batch request
+            time.sleep(3.05 if not api_key else 1.05)
+            response.raise_for_status()
+            papers = response.json()
+            results.extend(
+                paper["externalIds"] if paper and paper.get("externalIds") else None
+                for paper in papers
+            )
+        except Exception as e:
+            if raise_on_error:
+                raise
+            print(f"Semantic Scholar batch request failed: {e}")
+            results.extend(None for _ in chunk)
+    return results
+
+
 @cached(  # type: ignore[misc]
     cache=LRUCache(maxsize=2**12),
     key=lambda open_alex_token, doi: hashkey(doi.lower()),
