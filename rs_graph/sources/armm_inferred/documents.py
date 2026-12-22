@@ -21,6 +21,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import backoff
 import requests
@@ -284,11 +285,17 @@ class Reader:
             _THREAD_LOCAL.s3 = boto3.client("s3", region_name="us-east-1", config=config)
         return _THREAD_LOCAL.s3
 
+    def _headers(self, url: str) -> dict[str, str]:
+        """Return the header a requester-pays URL was signed with, which must be sent too."""
+        signed = parse_qs(urlparse(url).query).get("X-Amz-SignedHeaders", [""])[0]
+        return {"x-amz-request-payer": "requester"} if "x-amz-request-payer" in signed else {}
+
     def _get_range(self, bucket: str, key: str, start: int, end: int) -> bytes:
         if self.presigned is not None:
+            url = self.presigned[f"{bucket}/{key}"]
             response = requests.get(
-                self.presigned[f"{bucket}/{key}"],
-                headers={"Range": f"bytes={start}-{end}"},
+                url,
+                headers={"Range": f"bytes={start}-{end}", **self._headers(url)},
                 timeout=HTTP_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
@@ -307,8 +314,9 @@ class Reader:
         """Download one whole object to `dest`."""
         tmp = dest.with_suffix(".part")
         if self.presigned is not None:
+            url = self.presigned[f"{bucket}/{key}"]
             with requests.get(
-                self.presigned[f"{bucket}/{key}"], stream=True, timeout=HTTP_TIMEOUT_SECONDS
+                url, headers=self._headers(url), stream=True, timeout=HTTP_TIMEOUT_SECONDS
             ) as response:
                 response.raise_for_status()
                 with open(tmp, "wb") as f:

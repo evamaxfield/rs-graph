@@ -301,7 +301,7 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def remote_fetch(names: list[str]) -> None:
+def remote_fetch(names: list[str], label: str = "fetch") -> None:
     """Launch the fetch instance, wait for it, and download the links and fetch tables."""
     state = _state()
     bucket = state.get("bucket") or remote.create_bucket()
@@ -323,8 +323,10 @@ def remote_fetch(names: list[str]) -> None:
             mecabucket = f"{name}-src-monthly"
             requester += [(mecabucket, k) for k in frame["meca_key"].to_list()]
     put_names = [f"{n}-{k}" for n in names for k in ("links", "fetch")]
-    urls_url = remote.make_urls_file(bucket, objects, requester, put_names)
-    log_key = "out/fetch-log.txt"
+    urls_url = remote.make_urls_file(
+        bucket, objects, requester, put_names, key=f"control/urls-{label}.json"
+    )
+    log_key = f"out/{label}-log.txt"
     script = remote.bootstrap_script(
         "fetch",
         names,
@@ -334,11 +336,11 @@ def remote_fetch(names: list[str]) -> None:
         remote.presign(bucket, log_key, "put_object"),
     )
     instance_id = remote.launch(script, "rsg-newsources-fetch")
-    state["fetch_instance"] = instance_id
-    state["fetch_launched"] = remote.utc_now()
+    state[f"{label}_instance"] = instance_id
+    state[f"{label}_launched"] = remote.utc_now()
     _save_state(state)
     print(f"Launched fetch instance {instance_id}")
-    state["fetch_hours"] = remote.wait_for_termination(instance_id, bucket, log_key)
+    state[f"{label}_hours"] = remote.wait_for_termination(instance_id, bucket, log_key)
     _save_state(state)
     for name in names:
         source = load_source(name)
@@ -399,7 +401,7 @@ def remote_score(names: list[str]) -> None:
 def teardown() -> None:
     """Terminate both instances and delete the bucket; print what was confirmed."""
     state = _state()
-    for key in ("fetch_instance", "score_instance"):
+    for key in [k for k in state if k.endswith("_instance")]:
         if state.get(key):
             print(key, state[key], remote.terminate(state[key]))
     if state.get("bucket"):
@@ -503,6 +505,7 @@ def main() -> None:
         choices=["frame", "remote-fetch", "enrich", "remote-score", "finish", "teardown"],
     )
     parser.add_argument("--source", nargs="+", default=list(pipeline.SOURCE_NAMES))
+    parser.add_argument("--label", default="fetch")
     parser.add_argument("--github-tokens", default=".github-tokens.yml")
     parser.add_argument("--open-alex-tokens", default=".open-alex-tokens.yml")
     args = parser.parse_args()
@@ -511,7 +514,7 @@ def main() -> None:
     if args.command == "frame":
         make_frames(args.source)
     elif args.command == "remote-fetch":
-        remote_fetch(args.source)
+        remote_fetch(args.source, args.label)
     elif args.command == "enrich":
         from dotenv import dotenv_values
 
