@@ -112,7 +112,7 @@ def _parse_sourceforge_urls(url: str) -> types.CodeHostResult | None:
 
 def _clean_repo_name(repo: str) -> str:
     name = repo.split("/")[0]
-    name = name.replace(".git", "")
+    name = name.removesuffix(".git")
 
     return name
 
