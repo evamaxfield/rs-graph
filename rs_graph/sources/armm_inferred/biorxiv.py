@@ -18,9 +18,10 @@ import polars as pl
 import requests
 from tqdm import tqdm
 
-from .. import types
-from . import annotation_sheets, pmc_github
-from . import new_source_utils as nsu
+from ... import types
+from . import annotation_sheet as annotation_sheets
+from . import pmc
+from . import utils as nsu
 
 ###############################################################################
 
@@ -192,7 +193,7 @@ def fetch_jats(key: str, size: int, cache_dir: Path) -> bytes | None:
 
 def _first_text(root: Any, tag: str, **attrs: str) -> str | None:
     for el in root.iter():
-        if pmc_github._local(el) == tag and all(el.get(k) == v for k, v in attrs.items()):
+        if pmc._local(el) == tag and all(el.get(k) == v for k, v in attrs.items()):
             text = " ".join("".join(el.itertext()).split())
             if text:
                 return text
@@ -202,17 +203,17 @@ def _first_text(root: Any, tag: str, **attrs: str) -> str | None:
 def _article_fields(root: Any) -> dict[str, Any]:
     year: int | None = None
     for el in root.iter():
-        if pmc_github._local(el) == "pub-date":
-            value = pmc_github._child_text(el, "year")
+        if pmc._local(el) == "pub-date":
+            value = pmc._child_text(el, "year")
             if value.isdigit():
                 year = int(value)
                 break
-    body = next((el for el in root.iter() if pmc_github._local(el) == "body"), None)
+    body = next((el for el in root.iter() if pmc._local(el) == "body"), None)
     n_paragraphs = (
-        sum(1 for el in body.iter() if pmc_github._local(el) == "p") if body is not None else 0
+        sum(1 for el in body.iter() if pmc._local(el) == "p") if body is not None else 0
     )
     return {
-        "doi": pmc_github._clean_doi(_first_text(root, "article-id", **{"pub-id-type": "doi"})),
+        "doi": pmc._clean_doi(_first_text(root, "article-id", **{"pub-id-type": "doi"})),
         "article_version": _first_text(root, "article-version"),
         "pub_year": year,
         "subject": _first_text(root, "subj-group", **{"subj-group-type": "hwp-journal-coll"}),
@@ -242,14 +243,14 @@ def _scan_one(
         xml = fetch_jats(key, size, cache_dir)
     except Exception:
         xml = None
-    root = pmc_github._parse_xml(xml) if xml is not None else None
+    root = pmc._parse_xml(xml) if xml is not None else None
     if root is None:
         return article, []
 
     article.update(_article_fields(root), fetch_ok=True)
     hits = [
         {"meca_key": key, "doi": article["doi"], **parsed}
-        for parsed in pmc_github.parse_links(pmc_github._extract_from_root(root))
+        for parsed in pmc.parse_links(pmc._extract_from_root(root))
     ]
     article["n_github_hits"] = len(hits)
     article["n_parsed_repos"] = len(
@@ -308,7 +309,7 @@ def fetch_published_dois(dois: list[str], cache_dir: Path | None) -> dict[str, s
         published = [
             r.get("published") for r in records if r.get("published") not in (None, "", "NA")
         ]
-        return pmc_github._clean_doi(published[-1]) if published else None
+        return pmc._clean_doi(published[-1]) if published else None
 
     with ThreadPoolExecutor(max_workers=API_WORKERS) as executor:
         results = list(
@@ -361,7 +362,7 @@ def sample_articles(
             pl.len().alias("n_mentions"),
             pl.col("context").alias("contexts"),
             pl.col("section")
-            .is_in(list(pmc_github.AVAILABILITY_SECTIONS))
+            .is_in(list(pmc.AVAILABILITY_SECTIONS))
             .any()
             .alias("in_availability_statement"),
         )

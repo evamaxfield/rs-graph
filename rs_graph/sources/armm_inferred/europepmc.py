@@ -2,7 +2,7 @@
 
 """GitHub links in Europe PMC full-text preprint XML (REST API), scored with the ARMM.
 
-PMCID articles are the pmc_github bucket; this covers preprints only Europe PMC holds (SRC:PPR).
+PMCID articles are the pmc bucket; this covers preprints only Europe PMC holds (SRC:PPR).
 """
 
 from __future__ import annotations
@@ -19,9 +19,10 @@ import requests
 from sci_soft_models import binary_article_repo_em
 from tqdm import tqdm
 
-from .. import types
-from . import annotation_sheets, pmc_github
-from . import new_source_utils as nsu
+from ... import types
+from . import annotation_sheet as annotation_sheets
+from . import pmc
+from . import utils as nsu
 
 ###############################################################################
 
@@ -128,7 +129,7 @@ def list_fulltext_preprints(cache_path: Path) -> pl.DataFrame:
                 rows.append(
                     {
                         "ppr_id": res.get("id"),
-                        "doi": pmc_github._clean_doi(res.get("doi")),
+                        "doi": pmc._clean_doi(res.get("doi")),
                         "publisher": (res.get("bookOrReportDetails") or {}).get("publisher"),
                         "pub_year": res.get("pubYear"),
                         "license": res.get("license"),
@@ -171,7 +172,7 @@ def fetch_fulltext_xml(ppr_id: str, cache_dir: Path) -> bytes | None:
 
 
 ###############################################################################
-# Step 3: scan for GitHub links (extraction and sections from pmc_github)
+# Step 3: scan for GitHub links (extraction and sections from pmc)
 
 
 def _scan_one(row: dict[str, Any], cache_dir: Path) -> tuple[dict[str, Any], list[dict]]:
@@ -194,14 +195,14 @@ def _scan_one(row: dict[str, Any], cache_dir: Path) -> tuple[dict[str, Any], lis
     if xml is None or (b"github" not in xml.lower() and article["doi"]):
         return article, []
 
-    root = pmc_github._parse_xml(xml)
+    root = pmc._parse_xml(xml)
     if root is None:
         return article, []
     if not article["doi"]:
-        article["doi"] = pmc_github._clean_doi(pmc_github._xml_doi_and_year(root)[0])
+        article["doi"] = pmc._clean_doi(pmc._xml_doi_and_year(root)[0])
     hits = [
         {"ppr_id": ppr_id, "doi": article["doi"], **parsed}
-        for parsed in pmc_github.parse_links(pmc_github._extract_from_root(root))
+        for parsed in pmc.parse_links(pmc._extract_from_root(root))
     ]
     article["n_github_hits"] = len(hits)
     article["n_parsed_repos"] = len(
@@ -310,7 +311,7 @@ def build_pairs(articles_df: pl.DataFrame, hits_df: pl.DataFrame) -> pl.DataFram
             pl.len().alias("n_mentions"),
             pl.col("context").alias("contexts"),
             pl.col("section")
-            .is_in(list(pmc_github.AVAILABILITY_SECTIONS))
+            .is_in(list(pmc.AVAILABILITY_SECTIONS))
             .any()
             .alias("in_availability_statement"),
         )
@@ -368,7 +369,7 @@ def published_versions(version_ids: list[str]) -> pl.DataFrame:
             rows.append(
                 {
                     "published_version_id": f"{res.get('source')}:{res.get('id')}",
-                    "published_doi": pmc_github._clean_doi(res.get("doi")),
+                    "published_doi": pmc._clean_doi(res.get("doi")),
                     "published_pmcid": res.get("pmcid"),
                 }
             )

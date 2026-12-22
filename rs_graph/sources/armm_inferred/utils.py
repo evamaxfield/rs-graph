@@ -26,7 +26,7 @@ from tqdm import tqdm
 if TYPE_CHECKING:
     from sci_soft_models import binary_article_repo_em, dev_author_em
 
-    from .. import types
+    from ... import types
 
 ###############################################################################
 
@@ -165,9 +165,9 @@ def fetch_articles(
     cache_dir: Path | None,
     source: str = ENRICHMENT_SOURCE,
 ) -> dict[str, types.OpenAlexResultModels | types.ErrorResult]:
-    from .. import types
-    from ..bin import pipeline_utils
-    from ..enrichment import article
+    from ... import types
+    from ...bin import pipeline_utils
+    from ...enrichment import article
 
     tokens = pipeline_utils._load_open_alex_tokens(open_alex_tokens_file)
     token_cycle = itertools.cycle(tokens)
@@ -214,8 +214,8 @@ def fetch_repos(
 ) -> dict[str, types.GitHubResultModels | types.ErrorResult]:
     from gh_tokens_loader import GitHubTokensCycler
 
-    from .. import types
-    from ..enrichment import github
+    from ... import types
+    from ...enrichment import github
 
     cycler = GitHubTokensCycler(gh_tokens_file=github_tokens_file)
     n_tokens = len(cycler)
@@ -498,7 +498,7 @@ def build_model_inputs(
 
     With `arxiv_id` None the `readme_mentions_arxiv_id` flag is dropped from the fields.
     """
-    from .. import types
+    from ... import types
 
     try:
         armm = build_armm_input(article, repo)
@@ -537,7 +537,7 @@ def parse_github_link(
     url: str, strip_git_suffix: bool = False
 ) -> tuple[str, str | None, str | None]:
     """Return (status, owner, name) for a link; owner and name are None unless status is ok."""
-    from ..utils import code_host_parsing
+    from ...utils import code_host_parsing
 
     url = re.split(r"[?#]", url)[0]
     owner: str | None = None

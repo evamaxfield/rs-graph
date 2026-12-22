@@ -17,9 +17,9 @@ import backoff
 import polars as pl
 import requests
 
-from .. import types
-from . import new_source_utils as nsu
-from . import pmc_github
+from ... import types
+from . import pmc
+from . import utils as nsu
 
 ###############################################################################
 
@@ -244,16 +244,16 @@ def openalex_fulltext_counts(
 def links_from_text(text: str | None, section: str) -> list[dict[str, str]]:
     """GitHub URLs in plain text, each with its section and surrounding context."""
     hits: dict[str, dict[str, str]] = {}
-    for url in pmc_github._urls_in(text):
+    for url in pmc._urls_in(text):
         if url in hits or text is None:
             continue
         index = text.lower().find(url.lower())
-        start = max(0, index - pmc_github.CONTEXT_CHARS // 2)
+        start = max(0, index - pmc.CONTEXT_CHARS // 2)
         hits[url] = {
             "url": url,
             "section": section,
             "element_tag": "text",
-            "context": text[start : start + pmc_github.CONTEXT_CHARS],
+            "context": text[start : start + pmc.CONTEXT_CHARS],
         }
     return list(hits.values())
 
@@ -281,7 +281,7 @@ def links_from_pdf(pdf_bytes: bytes) -> list[dict[str, str]]:
             continue
         window = " ".join(lines[max(0, i - 2) : i + 3])
         for hit in links_from_text(line, section):
-            hit["context"] = window[: pmc_github.CONTEXT_CHARS * 2]
+            hit["context"] = window[: pmc.CONTEXT_CHARS * 2]
             hit["element_tag"] = "pdf_line"
             hits.append(hit)
     return hits
@@ -295,7 +295,7 @@ def scan_pdf_dir(pdf_dir: Path, works: pl.DataFrame) -> pl.DataFrame:
         doi = by_name.get(path.stem)
         if doi is None:
             continue
-        hits = pmc_github.parse_links(links_from_pdf(path.read_bytes()))
+        hits = pmc.parse_links(links_from_pdf(path.read_bytes()))
         rows.extend({"doi": doi, **hit} for hit in hits)
     return _hits_frame(rows)
 
@@ -303,7 +303,7 @@ def scan_pdf_dir(pdf_dir: Path, works: pl.DataFrame) -> pl.DataFrame:
 def _hits_frame(rows: list[dict[str, Any]]) -> pl.DataFrame:
     schema = {
         "doi": pl.String,
-        **{k: v for k, v in pmc_github.HITS_SCHEMA.items() if k not in ("pmcid", "doi")},
+        **{k: v for k, v in pmc.HITS_SCHEMA.items() if k not in ("pmcid", "doi")},
     }
     return pl.DataFrame(rows, schema=schema)
 
@@ -312,7 +312,7 @@ def scan_abstracts(preprints: pl.DataFrame) -> pl.DataFrame:
     """GitHub links in every preprint abstract."""
     rows: list[dict[str, Any]] = []
     for row in preprints.select("doi", "abstract").iter_rows(named=True):
-        hits = pmc_github.parse_links(links_from_text(row["abstract"], "abstract"))
+        hits = pmc.parse_links(links_from_text(row["abstract"], "abstract"))
         rows.extend({"doi": row["doi"], **hit} for hit in hits)
     hits_df = _hits_frame(rows)
     print(f"Abstract GitHub hits: {len(hits_df)} in {hits_df['doi'].n_unique()} preprints")
@@ -347,7 +347,7 @@ def build_pairs(
             pl.len().alias("n_mentions"),
             pl.col("context"),
             pl.col("section")
-            .is_in(list(pmc_github.AVAILABILITY_SECTIONS))
+            .is_in(list(pmc.AVAILABILITY_SECTIONS))
             .any()
             .alias("in_availability_statement"),
         )

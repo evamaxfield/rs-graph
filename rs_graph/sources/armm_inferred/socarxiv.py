@@ -876,7 +876,7 @@ def load_scan_cache(cache_dir: Path) -> tuple[pl.DataFrame, pl.DataFrame]:
 
 def parse_links(hits_df: pl.DataFrame) -> pl.DataFrame:
     """Run each URL through the code host parser and record how it went."""
-    from ..utils import code_host_parsing
+    from ...utils import code_host_parsing
 
     rows: list[dict[str, Any]] = []
     for hit in hits_df.to_dicts():
@@ -933,7 +933,7 @@ def build_pairs(
     rs_graph_full_dir: str | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, int]]:
     """Form (preprint DOI, repo) pairs, flag pairs already in RS-Graph, sample preprints."""
-    from . import new_source_utils as nsu
+    from . import utils as nsu
 
     ok_hits = parsed_hits_df.filter(
         (pl.col("parse_status") == "ok") & pl.col("preprint_doi").is_not_null()
@@ -1034,8 +1034,8 @@ def enrich(
     cache_dir: str | Path | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame, list[Any]]:
     """Fetch OpenAlex and GitHub data; return enriched pairs, the ARMM input table, errors."""
-    from .. import types
-    from . import new_source_utils as nsu
+    from ... import types
+    from . import utils as nsu
 
     cache_path = Path(cache_dir) if cache_dir else Path("cache")
     pair_rows = pairs.to_dicts()
@@ -1207,7 +1207,7 @@ def score_armm_table(armm_table: pl.DataFrame) -> pl.DataFrame:
     """Score an ARMM input table; return doi, repo_identifier, label, confidence, model."""
     from sci_soft_models import binary_article_repo_em as armm_mod
 
-    from ..enrichment import entity_matching
+    from ...enrichment import entity_matching
 
     model = entity_matching._get_article_repo_model()
     rows = armm_table.to_dicts()
@@ -1258,7 +1258,7 @@ def get_dataset(
     **kwargs: Any,
 ) -> Any:
     """Return every sampled pair the ARMM matches at confidence >= 0.9994."""
-    from .. import types
+    from ... import types
 
     preprints = pl.read_parquet(scanned_preprints_file)
     parsed = parse_links(pl.read_parquet(hits_file))

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import polars as pl
 
-from .new_source_utils import ARMM_THRESHOLD
+from .utils import ARMM_THRESHOLD
 
 ###############################################################################
 

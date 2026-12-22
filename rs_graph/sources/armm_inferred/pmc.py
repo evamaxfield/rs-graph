@@ -21,9 +21,9 @@ from lxml import etree
 from sci_soft_models import binary_article_repo_em, dev_author_em
 from tqdm import tqdm
 
-from .. import types
-from . import annotation_sheets
-from . import new_source_utils as nsu
+from ... import types
+from . import annotation_sheet as annotation_sheets
+from . import utils as nsu
 
 ###############################################################################
 
@@ -672,7 +672,7 @@ def _openalex_pmid_dois(pmids: list[str], open_alex_tokens_file: str) -> dict[st
     """Map PMIDs to DOIs with OpenAlex (PMIDs outside PMC are unknown to the converter)."""
     import pyalex
 
-    from ..bin import pipeline_utils
+    from ...bin import pipeline_utils
 
     pyalex.config.api_key = pipeline_utils._load_open_alex_tokens(open_alex_tokens_file)[0]
     found: dict[str, str | None] = {}

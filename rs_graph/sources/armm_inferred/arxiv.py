@@ -18,10 +18,10 @@ from typing import Any
 
 import polars as pl
 
-from .. import types
-from ..utils import code_host_parsing
-from . import annotation_sheets
-from . import new_source_utils as nsu
+from ... import types
+from ...utils import code_host_parsing
+from . import annotation_sheet as annotation_sheets
+from . import utils as nsu
 
 ###############################################################################
 
@@ -580,7 +580,7 @@ def drop_alternate_doi_pairs(df: pl.DataFrame, rs_graph_full_dir: str) -> pl.Dat
 
 def flag_pwc(pairs: pl.DataFrame) -> pl.DataFrame:
     """Mark pairs that the Papers with Code snapshot links, official or not."""
-    from . import pwc
+    from .. import pwc
 
     official: set[PairKey] = set()
     unofficial: set[PairKey] = set()
@@ -666,7 +666,7 @@ def enrich(
 
 def score_armm(armm_inputs: dict[PairKey, Any]) -> dict[PairKey, dict[str, Any]]:
     """Run the ARMM in batches on the local device and map results back by identity."""
-    from ..enrichment import entity_matching
+    from ...enrichment import entity_matching
 
     model = entity_matching._get_article_repo_model()
     results = nsu.armm_results_for_keys(

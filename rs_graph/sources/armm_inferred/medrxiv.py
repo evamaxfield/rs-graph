@@ -26,10 +26,10 @@ from botocore.config import Config
 from sci_soft_models import binary_article_repo_em
 from tqdm import tqdm
 
-from .. import types
-from . import annotation_sheets
-from . import new_source_utils as nsu
-from .pmc_github import (
+from ... import types
+from . import annotation_sheet as annotation_sheets
+from . import utils as nsu
+from .pmc import (
     ARMM_THRESHOLD,
     AVAILABILITY_SECTIONS,
     _clean_doi,

@@ -17,11 +17,11 @@ import polars as pl
 import requests
 from tqdm import tqdm
 
-from . import new_source_utils as nsu
+from . import utils as nsu
 
 # Imported lazily so the scan and scoring steps run without sci-soft-models installed
 if TYPE_CHECKING:
-    from .. import types
+    from ... import types
 
 ###############################################################################
 
@@ -581,7 +581,7 @@ def enrich_pairs(
     cache_dir: Path,
 ) -> tuple[dict[PairKey, Any], dict[PairKey, dict[str, Any]], dict[PairKey, types.ErrorResult]]:
     """Fetch OpenAlex and GitHub data for each pair and build the ARMM inputs."""
-    from .. import types
+    from ... import types
 
     rows = pairs.to_dicts()
     articles = nsu.fetch_articles(
@@ -694,7 +694,7 @@ def get_dataset(
     **kwargs: Any,
 ) -> types.SuccessAndErroredResultsLists[types.BasicRepositoryDocumentPair]:
     """Return every scored pair the ARMM matches at confidence >= 0.9994."""
-    from .. import types
+    from ... import types
 
     scored = pl.read_parquet(scored_pairs_path)
     pairs = [

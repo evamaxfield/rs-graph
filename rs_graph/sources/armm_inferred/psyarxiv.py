@@ -744,7 +744,7 @@ def scan(
 
 def parse_hits(hits: pl.DataFrame) -> pl.DataFrame:
     """Parse GitHub hits to owner/repo with rs_graph's code host parser."""
-    from ..utils import code_host_parsing
+    from ...utils import code_host_parsing
 
     rows: list[dict[str, Any]] = []
     for hit in hits.filter(pl.col("host") == "github").to_dicts():
@@ -899,8 +899,8 @@ def enrich(
     cache_dir: Path,
 ) -> tuple[pl.DataFrame, dict[PairKey, Any]]:
     """Fetch OpenAlex (preprint DOI, then published DOI) and GitHub data; build ARMM inputs."""
-    from .. import types
-    from . import new_source_utils as nsu
+    from ... import types
+    from . import utils as nsu
 
     rows = pairs.to_dicts()
     dois = sorted(
@@ -952,7 +952,7 @@ ARMM_HF_MODEL = "evamxb/binary-article-repo-em-clf-optimized"
 
 def armm_input_texts(armm_inputs: dict[PairKey, Any]) -> list[dict[str, str]]:
     """On the Mac: format each pair's ARMM input string exactly as sci_soft_models does."""
-    from rs_graph.sources import new_source_utils as nsu
+    from rs_graph.sources.armm_inferred import utils as nsu
 
     return [
         {"preprint_id": key[0], "repo_identifier": key[1], "text": nsu.armm_input_text(pair)}
@@ -1073,7 +1073,7 @@ def make_annotation_sheets(
     Sheet 3: the same two bands for body-section links outside availability; `hits` (the
     per-link table) supplies their URLs and contexts.
     """
-    from rs_graph.sources import annotation_sheets
+    from rs_graph.sources.armm_inferred import annotation_sheet as annotation_sheets
 
     review_dir = Path(review_dir)
     scored = with_primary_doi(pl.read_parquet(scored_pairs_path)).filter(
@@ -1146,7 +1146,7 @@ def get_dataset(
     **kwargs: Any,
 ) -> Any:
     """Return the scored sample's pairs at ARMM confidence >= 0.9994 (sample only)."""
-    from .. import types
+    from ... import types
 
     scored = with_primary_doi(pl.read_parquet(scored_pairs_path))
     pairs = [
