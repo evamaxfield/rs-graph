@@ -10,7 +10,6 @@ import random
 import re
 import tarfile
 import time
-import traceback
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -21,6 +20,8 @@ import polars as pl
 
 from .. import types
 from ..utils import code_host_parsing
+from . import annotation_sheets
+from . import new_source_utils as nsu
 
 ###############################################################################
 
@@ -28,9 +29,9 @@ SOURCE_NAME = "arxiv-github"
 DEFAULT_SAMPLE_SIZE = 1000
 DEFAULT_SEED = 20261222
 DEFAULT_N_TARS = 200
-DEFAULT_RS_GRAPH_FULL_DIR = "rs-graph-v2-hf-upload/full"
-ARMM_THRESHOLD = 0.9994
-ARMM_BATCH_SIZE = 64
+DEFAULT_RS_GRAPH_FULL_DIR = nsu.DEFAULT_RS_GRAPH_FULL_DIR
+ARMM_THRESHOLD = nsu.ARMM_THRESHOLD
+ARMM_BATCH_SIZE = nsu.ARMM_BATCH_SIZE
 ARXIV_BUCKET = "arxiv"
 ARXIV_REGION = "us-east-1"
 MANIFEST_KEY = "src/arXiv_src_manifest.xml"
@@ -40,7 +41,7 @@ MAX_MEMBER_BYTES = 200_000_000
 TEXT_SUFFIXES = (".tex", ".ltx", ".latex", ".bbl")
 AVAILABILITY_SECTIONS = ("code_availability", "data_availability")
 
-PairKey = tuple[str, str]
+PairKey = nsu.PairKey
 Span = tuple[int, int]
 
 GITHUB_URL_PATTERN = re.compile(
@@ -104,23 +105,8 @@ ARXIV_API_DELAY_SECONDS = 3
 ARXIV_API_RETRIES = 4
 ARXIV_API_BACKOFF_SECONDS = 30
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
-ANNOTATION_SIZE = 40
-ANNOTATION_BANDS = [("0.999-0.9994", 0.999, ARMM_THRESHOLD), ("0.99-0.999", 0.99, 0.999)]
-ANNOTATION_COLUMNS = [
-    "pair_id",
-    "primary_doi",
-    "alternate_doi",
-    "doi_url",
-    "article_url",
-    "title",
-    "year",
-    "repo_url",
-    "original_link_url",
-    "link_sections",
-    "link_context",
-    "label",
-    "notes",
-]
+ANNOTATION_SIZE = annotation_sheets.SHEET_SIZE
+ANNOTATION_COLUMNS = annotation_sheets.SHEET_COLUMNS
 CODE_WORD_PATTERN = re.compile(r"\b(code|software|implementation|reproducib)", re.IGNORECASE)
 SEC_TITLE_SECTIONS = [
     (re.compile(r"acknowledg", re.IGNORECASE), "acknowledgements"),
@@ -316,34 +302,7 @@ def extract_github_links(name: str, raw: str) -> list[dict[str, str]]:
 
 def parse_links(hits: list[dict[str, str]]) -> list[dict[str, str | None]]:
     """Run each URL through the code host parser and record how it went."""
-    out: list[dict[str, str | None]] = []
-    for hit in hits:
-        url = re.split(r"[?#]", hit["url"])[0]
-        owner: str | None = None
-        name: str | None = None
-        try:
-            parsed = code_host_parsing.parse_code_host_url(url)
-        except ValueError:
-            status = "error"
-        else:
-            owner, name = parsed.owner, parsed.name
-            if parsed.host != "github":
-                status = "not_github"
-            elif owner and name:
-                status = "ok"
-            else:
-                status = "owner_only"
-        ok = status == "ok"
-        out.append(
-            {
-                **hit,
-                "parse_status": status,
-                "repo_owner": owner if ok else None,
-                "repo_name": name if ok else None,
-                "repo_identifier": f"{owner}/{name}".lower() if ok else None,
-            }
-        )
-    return out
+    return nsu.parse_links(hits)
 
 
 ###############################################################################
@@ -529,8 +488,6 @@ def sample_papers(
     rs_graph_full_dir: str | None = None,
 ) -> tuple[pl.DataFrame, dict[str, int]]:
     """Sample papers with a parsed repo and return one row per new (doi, repo) pair."""
-    from . import pwc_unofficial
-
     ok_hits = hits_df.filter(pl.col("parse_status") == "ok")
     eligible = papers_df.filter(pl.col("arxiv_id").is_in(ok_hits["arxiv_id"].implode())).sort(
         "arxiv_id"
@@ -562,7 +519,7 @@ def sample_papers(
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
 
     full_dir = rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR
-    kept_primary = pwc_unofficial.drop_existing_rs_graph_pairs(pairs, full_dir)
+    kept_primary = nsu.drop_existing_rs_graph_pairs(pairs, full_dir)
     kept = drop_alternate_doi_pairs(kept_primary, full_dir)
     stats = {
         "eligible_papers": len(eligible),
@@ -667,14 +624,12 @@ def enrich(
     cache_dir: str,
 ) -> tuple[pl.DataFrame, dict[PairKey, Any], list[types.ErrorResult]]:
     """Fetch OpenAlex and GitHub data; return the table, ARMM inputs and errors."""
-    from . import pwc_unofficial
-
     cache_path = Path(cache_dir)
     rows = pairs.to_dicts()
-    articles = pwc_unofficial._fetch_articles(
+    articles = nsu.fetch_articles(
         sorted({row["doi"] for row in rows}), open_alex_tokens_file, cache_path
     )
-    repos = pwc_unofficial._fetch_repos(
+    repos = nsu.fetch_repos(
         sorted({(row["repo_owner"], row["repo_name"]) for row in rows}),
         github_tokens_file,
         cache_path,
@@ -692,21 +647,14 @@ def enrich(
         elif isinstance(repo_result, types.ErrorResult):
             errors[key] = repo_result
         else:
-            try:
-                armm_inputs[key] = pwc_unofficial._build_armm_input(article_result, repo_result)
-                out.update(
-                    pwc_unofficial._enriched_fields(
-                        {"arxiv_id": row["arxiv_id"]}, article_result, repo_result
-                    )
-                )
-            except Exception as e:
-                errors[key] = types.ErrorResult(
-                    source=SOURCE_NAME,
-                    step="build-model-inputs",
-                    identifier=f"{key[0]} {key[1]}",
-                    error=str(e),
-                    traceback=traceback.format_exc(),
-                )
+            built = nsu.build_model_inputs(
+                key, article_result, repo_result, SOURCE_NAME, arxiv_id=row["arxiv_id"]
+            )
+            if isinstance(built, types.ErrorResult):
+                errors[key] = built
+            else:
+                armm_inputs[key] = built.armm
+                out.update(built.fields)
         error = errors.get(key)
         out["enrichment_ok"] = key in armm_inputs
         out["error_step"] = error.step if error else None
@@ -717,40 +665,15 @@ def enrich(
 
 def score_armm(armm_inputs: dict[PairKey, Any]) -> dict[PairKey, dict[str, Any]]:
     """Run the ARMM in batches on the local device and map results back by identity."""
-    from sci_soft_models import binary_article_repo_em
-
     from ..enrichment import entity_matching
 
     model = entity_matching._get_article_repo_model()
-    keys = list(armm_inputs)
-    matched: dict[PairKey, dict[str, Any]] = {}
-    for start in range(0, len(keys), ARMM_BATCH_SIZE):
-        batch = keys[start : start + ARMM_BATCH_SIZE]
-        id_to_key = {id(armm_inputs[k].article_details): k for k in batch}
-        for result in binary_article_repo_em.match_articles_and_repositories(
-            inference_ready_article_repository_pairs=[armm_inputs[k] for k in batch],
-            model_choice="optimized",
-            loaded_binary_article_repo_em_model=model,
-            skip_pairs_with_missing_or_short_readme=False,
-        ):
-            matched[id_to_key[id(result.article_details)]] = {
-                "armm_label": "match",
-                "armm_confidence": result.confidence,
-                "armm_model_name": result.model_name,
-                "armm_model_version": result.model_version,
-            }
-    details = binary_article_repo_em.get_model_details("optimized")
+    results = nsu.armm_results_for_keys(
+        list(armm_inputs), nsu.match_armm_batches(armm_inputs, model)
+    )
     return {
-        key: matched.get(
-            key,
-            {
-                "armm_label": "no-match",
-                "armm_confidence": None,
-                "armm_model_name": details.name,
-                "armm_model_version": details.version,
-            },
-        )
-        for key in keys
+        key: {f"armm_{name}": value for name, value in result.items()}
+        for key, result in results.items()
     }
 
 
@@ -844,30 +767,8 @@ def drop_published_doi_pairs(
 ) -> pl.DataFrame:
     """Drop pairs RS-Graph already holds under the journal DOI as primary or alternate."""
     full_dir = Path(rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR)
-    documents = pl.concat(
-        [
-            pl.read_parquet(full_dir / "document.parquet", columns=["id", "doi"]).rename(
-                {"id": "document_id"}
-            ),
-            pl.read_parquet(
-                full_dir / "document_alternate_doi.parquet", columns=["document_id", "doi"]
-            ),
-        ]
-    ).with_columns(pl.col("doi").str.to_lowercase())
-    repositories = pl.read_parquet(
-        full_dir / "repository.parquet", columns=["id", "owner", "name"]
-    ).select(
-        pl.col("id").alias("repository_id"),
-        (pl.col("owner") + "/" + pl.col("name")).str.to_lowercase().alias("repo_identifier"),
-    )
-    links = pl.read_parquet(
-        full_dir / "document_repository_link.parquet", columns=["document_id", "repository_id"]
-    )
-    existing = (
-        links.join(documents, on="document_id")
-        .join(repositories, on="repository_id")
-        .select(pl.col("doi").alias("published_doi"), "repo_identifier")
-        .unique()
+    existing = nsu.load_existing_pairs(full_dir, include_alternate_dois=True).rename(
+        {"doi": "published_doi"}
     )
     kept = df.join(existing, on=["published_doi", "repo_identifier"], how="anti")
     print(f"Dropped as in RS-Graph under the journal DOI: {len(df) - len(kept)}")
@@ -971,33 +872,43 @@ def make_annotation_sheets(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    passing = scored.filter(pl.col("armm_confidence") >= ARMM_THRESHOLD).sort(
-        "doi", "repo_identifier"
+    sort_by = ("doi", "repo_identifier")
+    sheet1_spec = annotation_sheets.SheetSpec(
+        stem="sheet1-general-40",
+        bands=(annotation_sheets.Band(">=0.9994", ARMM_THRESHOLD, None, n_rows),),
+        pool=None,
+        sort_by=sort_by,
+        shuffle_draw=True,
+        mix=False,
     )
-    sheet1 = passing.sample(n=min(n_rows, len(passing)), seed=seed, shuffle=True)
-    sheet1 = _sheet_rows(sheet1.with_columns(band=pl.lit(">=0.9994")), "arxiv-g", False)
-
-    per_band = n_rows // len(ANNOTATION_BANDS)
-    band_frames = []
-    counts = {"sheet1_>=0.9994": len(sheet1)}
-    for name, low, high in ANNOTATION_BANDS:
-        pool = scored.filter(
-            pl.col("in_availability_statement")
-            & (pl.col("armm_confidence") >= low)
-            & (pl.col("armm_confidence") < high)
-        ).sort("doi", "repo_identifier")
-        picked = pool.sample(n=min(per_band, len(pool)), seed=seed, shuffle=True)
-        band_frames.append(picked.with_columns(band=pl.lit(name)))
-        counts[f"sheet2_{name}"] = len(picked)
-        counts[f"sheet2_{name}_pool"] = len(pool)
-    sheet2 = pl.concat(band_frames).sample(fraction=1.0, seed=seed, shuffle=True)
+    per_band = n_rows // len(annotation_sheets.NEAR_MISS_BANDS)
+    sheet2_spec = annotation_sheets.SheetSpec(
+        stem="sheet2-availability-40",
+        bands=tuple(
+            annotation_sheets.Band(b.label, b.low, b.high, per_band)
+            for b in annotation_sheets.NEAR_MISS_BANDS
+        ),
+        pool=annotation_sheets.AVAILABILITY_POOL,
+        sort_by=sort_by,
+        shuffle_draw=True,
+        mix=True,
+    )
+    sheet1, _ = annotation_sheets.draw_sheet(scored, sheet1_spec, seed)
+    sheet2, sheet2_counts = annotation_sheets.draw_sheet(scored, sheet2_spec, seed)
+    sheet1 = _sheet_rows(sheet1, "arxiv-g", False)
     sheet2 = _sheet_rows(sheet2, "arxiv-a", True)
+    counts = {"sheet1_>=0.9994": len(sheet1)}
+    for band in sheet2_spec.bands:
+        counts[f"sheet2_{band.label}"] = sheet2_counts[band.label]
+        counts[f"sheet2_{band.label}_pool"] = sheet2_counts[f"{band.label}_pool"]
 
-    for sheet, stem in [
-        (sheet1, "eva-annotation-arxiv-sheet1-general-40"),
-        (sheet2, "eva-annotation-arxiv-sheet2-availability-40"),
-    ]:
-        sheet.select(ANNOTATION_COLUMNS).write_csv(out / f"{stem}.csv")
-        sheet.select("pair_id", "confidence", "band").write_csv(out / f"{stem}-key.csv")
+    for sheet, spec in [(sheet1, sheet1_spec), (sheet2, sheet2_spec)]:
+        annotation_sheets.write_sheet(
+            sheet.select(ANNOTATION_COLUMNS),
+            sheet.select(annotation_sheets.KEY_COLUMNS),
+            out,
+            "arxiv",
+            spec.stem,
+        )
     print(counts)
     return counts

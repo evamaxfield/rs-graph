@@ -28,7 +28,7 @@ import requests
 from tqdm import tqdm
 
 # Scan functions use only the imports above so they run on a bare machine without the
-# rs-graph package; rs-graph, sci_soft_models and pwc_unofficial load lazily below
+# rs-graph package; rs-graph, sci_soft_models and new_source_utils load lazily below
 
 ###############################################################################
 
@@ -138,6 +138,7 @@ HITS_SCHEMA: dict[str, Any] = {
 ###############################################################################
 # Step 1: list preprints
 
+# Local copy: this file loads by path, so it cannot import new_source_utils at the top
 _thread_local = threading.local()
 
 
@@ -219,6 +220,7 @@ def _fetch_page(page: int, cache_dir: Path) -> dict[str, Any]:
     return data
 
 
+# Local copy of new_source_utils.clean_doi (also strips "doi:"), for the same reason
 def _clean_doi(doi: Any) -> str | None:
     if not isinstance(doi, str):
         return None
@@ -931,7 +933,7 @@ def build_pairs(
     rs_graph_full_dir: str | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, int]]:
     """Form (preprint DOI, repo) pairs, flag pairs already in RS-Graph, sample preprints."""
-    from . import pwc_unofficial
+    from . import new_source_utils as nsu
 
     ok_hits = parsed_hits_df.filter(
         (pl.col("parse_status") == "ok") & pl.col("preprint_doi").is_not_null()
@@ -977,7 +979,7 @@ def build_pairs(
             )
         ]
     ).unique()
-    kept_variants = pwc_unofficial.drop_existing_rs_graph_pairs(
+    kept_variants = nsu.drop_existing_rs_graph_pairs(
         variants, rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR
     )
     dropped = (
@@ -1033,7 +1035,7 @@ def enrich(
 ) -> tuple[pl.DataFrame, pl.DataFrame, list[Any]]:
     """Fetch OpenAlex and GitHub data; return enriched pairs, the ARMM input table, errors."""
     from .. import types
-    from . import pwc_unofficial
+    from . import new_source_utils as nsu
 
     cache_path = Path(cache_dir) if cache_dir else Path("cache")
     pair_rows = pairs.to_dicts()
@@ -1059,7 +1061,7 @@ def enrich(
         }
         if not todo:
             break
-        fetched = pwc_unofficial._fetch_articles(
+        fetched = nsu.fetch_articles(
             sorted(set(todo.values())), open_alex_tokens_file, cache_path
         )
         for doi, lookup in todo.items():
@@ -1072,7 +1074,7 @@ def enrich(
             if isinstance(articles[doi][1], types.ErrorResult)
         }
 
-    repos = pwc_unofficial._fetch_repos(
+    repos = nsu.fetch_repos(
         sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
         github_tokens_file,
         cache_path,
@@ -1091,11 +1093,10 @@ def enrich(
         elif isinstance(repo_result, types.ErrorResult):
             errors[key] = repo_result
         else:
+            # Kept local: _armm_row runs inside the same try as the model inputs
             try:
-                armm = pwc_unofficial._build_armm_input(article_result, repo_result)
-                fields = pwc_unofficial._enriched_fields(
-                    {"arxiv_id": "\x00"}, article_result, repo_result
-                )
+                armm = nsu.build_armm_input(article_result, repo_result)
+                fields = nsu.enriched_fields({"arxiv_id": "\x00"}, article_result, repo_result)
                 fields.pop("readme_mentions_arxiv_id", None)
                 out.update(fields)
                 armm_rows.append(_armm_row(key, armm))

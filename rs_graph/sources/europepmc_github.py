@@ -1,18 +1,14 @@
 #!/usr/bin/env python
 
-"""GitHub links in Europe PMC full-text preprint XML, scored with the ARMM to find article code.
+"""GitHub links in Europe PMC full-text preprint XML (REST API), scored with the ARMM.
 
-Europe PMC's PMCID articles are the PMC bucket the pmc_github module already scans; its
-downloadable full text adds almost nothing there, so this source covers the preprints Europe
-PMC holds as JATS XML (SRC:PPR AND HAS_FT:Y), fetched one by one from the REST API.
+PMCID articles are the pmc_github bucket; this covers preprints only Europe PMC holds (SRC:PPR).
 """
 
 from __future__ import annotations
 
 import gzip
-import threading
 import time
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -24,16 +20,17 @@ from sci_soft_models import binary_article_repo_em
 from tqdm import tqdm
 
 from .. import types
-from . import pmc_github, pwc_unofficial
+from . import annotation_sheets, pmc_github
+from . import new_source_utils as nsu
 
 ###############################################################################
 
 SOURCE_NAME = "europepmc-github"
 DEFAULT_SAMPLE_SIZE = 1000
 DEFAULT_SEED = 20261222
-DEFAULT_RS_GRAPH_FULL_DIR = "rs-graph-v2-hf-upload/full"
-ARMM_THRESHOLD = 0.9994
-ARMM_BATCH_SIZE = 64
+DEFAULT_RS_GRAPH_FULL_DIR = nsu.DEFAULT_RS_GRAPH_FULL_DIR
+ARMM_THRESHOLD = nsu.ARMM_THRESHOLD
+ARMM_BATCH_SIZE = nsu.ARMM_BATCH_SIZE
 REST_BASE_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 PREPRINT_QUERY = "SRC:PPR AND HAS_FT:Y"
 GITHUB_QUERY = f"{PREPRINT_QUERY} AND github*"
@@ -42,7 +39,7 @@ FETCH_WORKERS = 16
 FETCH_TIMEOUT_SECONDS = 60
 USER_AGENT = "rs-graph-research-sample/0.1"
 
-PairKey = tuple[str, str]
+PairKey = nsu.PairKey
 
 PREPRINTS_SCHEMA: dict[str, Any] = {
     "ppr_id": pl.String,
@@ -80,15 +77,9 @@ HITS_SCHEMA: dict[str, Any] = {
 ###############################################################################
 # Step 1: list every full-text preprint
 
-_thread_local = threading.local()
-
 
 def _session() -> requests.Session:
-    if not hasattr(_thread_local, "session"):
-        session = requests.Session()
-        session.headers["User-Agent"] = USER_AGENT
-        _thread_local.session = session
-    return _thread_local.session
+    return nsu.thread_session(USER_AGENT)
 
 
 @backoff.on_exception(backoff.expo, requests.RequestException, max_tries=3)
@@ -175,9 +166,7 @@ def fetch_fulltext_xml(ppr_id: str, cache_dir: Path) -> bytes | None:
     if response is None or not response.content.strip():
         missing_path.touch()
         return None
-    tmp_path = xml_path.with_suffix(".tmp")
-    tmp_path.write_bytes(gzip.compress(response.content))
-    tmp_path.replace(xml_path)
+    nsu.write_atomic(xml_path, gzip.compress(response.content))
     return response.content
 
 
@@ -347,7 +336,7 @@ def sample_articles(
 
     pairs = build_pairs(sampled, hits_df)
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
-    kept = pwc_unofficial.drop_existing_rs_graph_pairs(
+    kept = nsu.drop_existing_rs_graph_pairs(
         pairs, rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR
     )
     stats = {
@@ -422,37 +411,8 @@ def score_armm(
     model = binary_article_repo_em.load_binary_article_repository_em_model(
         model_choice="optimized", cache_dir=hf_cache_dir
     )
-    keys = list(armm_inputs.keys())
-    matched: dict[PairKey, dict[str, Any]] = {}
-    for start in tqdm(range(0, len(keys), ARMM_BATCH_SIZE), desc="ARMM batches"):
-        batch_keys = keys[start : start + ARMM_BATCH_SIZE]
-        id_to_key = {id(armm_inputs[k].article_details): k for k in batch_keys}
-        results = binary_article_repo_em.match_articles_and_repositories(
-            inference_ready_article_repository_pairs=[armm_inputs[k] for k in batch_keys],
-            model_choice="optimized",
-            loaded_binary_article_repo_em_model=model,
-            skip_pairs_with_missing_or_short_readme=False,
-        )
-        for result in results:
-            matched[id_to_key[id(result.article_details)]] = {
-                "label": "match",
-                "confidence": result.confidence,
-                "model_name": result.model_name,
-                "model_version": result.model_version,
-            }
-    details = binary_article_repo_em.get_model_details("optimized")
-    return {
-        key: matched.get(
-            key,
-            {
-                "label": "no-match",
-                "confidence": None,
-                "model_name": details.name,
-                "model_version": details.version,
-            },
-        )
-        for key in keys
-    }
+    matched = nsu.match_armm_batches(armm_inputs, model, progress=True)
+    return nsu.armm_results_for_keys(list(armm_inputs.keys()), matched)
 
 
 def enrich_pairs(
@@ -468,10 +428,10 @@ def enrich_pairs(
 ]:
     """Fetch OpenAlex and GitHub data and build ARMM inputs for every pair."""
     pair_rows = pairs.to_dicts()
-    articles = pwc_unofficial._fetch_articles(
+    articles = nsu.fetch_articles(
         sorted({row["doi"] for row in pair_rows}), open_alex_tokens_file, cache_dir
     )
-    repos = pwc_unofficial._fetch_repos(
+    repos = nsu.fetch_repos(
         sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
         github_tokens_file,
         cache_dir,
@@ -488,21 +448,12 @@ def enrich_pairs(
         elif isinstance(repo_result, types.ErrorResult):
             errors[key] = repo_result
         else:
-            try:
-                armm_inputs[key] = pwc_unofficial._build_armm_input(article_result, repo_result)
-                fields = pwc_unofficial._enriched_fields(
-                    {"arxiv_id": ""}, article_result, repo_result
-                )
-                fields.pop("readme_mentions_arxiv_id", None)
-                enriched[key] = fields
-            except Exception as e:
-                errors[key] = types.ErrorResult(
-                    source=SOURCE_NAME,
-                    step="build-model-inputs",
-                    identifier=f"{key[0]} {key[1]}",
-                    error=str(e),
-                    traceback=traceback.format_exc(),
-                )
+            built = nsu.build_model_inputs(key, article_result, repo_result, SOURCE_NAME)
+            if isinstance(built, types.ErrorResult):
+                errors[key] = built
+            else:
+                armm_inputs[key] = built.armm
+                enriched[key] = built.fields
     print(f"Enriched ok: {len(enriched)}; enrichment errors: {len(errors)}")
     return pair_rows, armm_inputs, enriched, errors
 
@@ -561,7 +512,7 @@ def get_dataset(
     )
     scores = score_armm(armm_inputs, hf_cache_dir) if armm_inputs else {}
     scored = add_primary_doi(assemble(pair_rows, enriched, errors, scores), preprints)
-    scored = pwc_unofficial.drop_existing_rs_graph_pairs(
+    scored = nsu.drop_existing_rs_graph_pairs(
         scored.with_columns(pl.col("primary_doi").alias("doi")),
         rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR,
     )
@@ -595,26 +546,8 @@ def get_dataset(
 ###############################################################################
 # Annotation sheets for Eva (blind: no confidence column; the key file holds it)
 
-SHEET_COLUMNS = [
-    "pair_id",
-    "primary_doi",
-    "alternate_doi",
-    "doi_url",
-    "article_url",
-    "title",
-    "year",
-    "repo_url",
-    "original_link_url",
-    "link_sections",
-    "link_context",
-    "label",
-    "notes",
-]
-SHEET_ROWS = 40
-AVAILABILITY_BANDS: list[tuple[str, float, float, int]] = [
-    ("0.999-0.9994", 0.999, ARMM_THRESHOLD, 20),
-    ("0.99-0.999", 0.99, 0.999, 20),
-]
+SHEET_COLUMNS = annotation_sheets.SHEET_COLUMNS
+SHEET_ROWS = annotation_sheets.SHEET_SIZE
 
 
 def _sheet_rows(df: pl.DataFrame, prefix: str) -> pl.DataFrame:
@@ -657,34 +590,44 @@ def make_annotation_sheets(
         .sort("doi", "repo_identifier")
     )
 
-    general = pool.filter(conf >= ARMM_THRESHOLD)
-    sheet1 = general.sample(
-        n=min(SHEET_ROWS, len(general)), seed=seed, shuffle=True
-    ).with_columns(pl.lit(">=0.9994").alias("band"))
-    counts = {"sheet1_>=0.9994": len(sheet1), "sheet1_pool": len(general)}
-
-    availability = pool.filter(pl.col("in_availability_statement"))
-    parts = []
-    for band, low, high, n in AVAILABILITY_BANDS:
-        in_band = availability.filter((conf >= low) & (conf < high))
-        parts.append(
-            in_band.sample(n=min(n, len(in_band)), seed=seed).with_columns(
-                pl.lit(band).alias("band")
-            )
-        )
-        counts[f"sheet2_{band}"] = len(parts[-1])
-        counts[f"sheet2_{band}_pool"] = len(in_band)
-    sheet2 = pl.concat(parts).sample(fraction=1.0, seed=seed, shuffle=True)
+    sheet1_spec = annotation_sheets.SheetSpec(
+        stem="sheet1-general-40",
+        bands=(annotation_sheets.GENERAL_BAND,),
+        pool=None,
+        sort_by=None,
+        shuffle_draw=True,
+        mix=False,
+    )
+    sheet2_spec = annotation_sheets.SheetSpec(
+        stem="sheet2-availability-40",
+        bands=annotation_sheets.NEAR_MISS_BANDS,
+        pool=annotation_sheets.AVAILABILITY_POOL,
+        sort_by=None,
+        shuffle_draw=False,
+        mix=True,
+    )
+    sheet1, sheet1_counts = annotation_sheets.draw_sheet(pool, sheet1_spec, seed)
+    sheet2, sheet2_counts = annotation_sheets.draw_sheet(pool, sheet2_spec, seed)
+    counts = {
+        "sheet1_>=0.9994": sheet1_counts[">=0.9994"],
+        "sheet1_pool": sheet1_counts[">=0.9994_pool"],
+    }
+    for band in sheet2_spec.bands:
+        counts[f"sheet2_{band.label}"] = sheet2_counts[band.label]
+        counts[f"sheet2_{band.label}_pool"] = sheet2_counts[f"{band.label}_pool"]
 
     name = SOURCE_NAME.removesuffix("-github")
-    for sheet, prefix, stem in [
-        (sheet1, f"{name}-g", f"eva-annotation-{name}-sheet1-general-40"),
-        (sheet2, f"{name}-a", f"eva-annotation-{name}-sheet2-availability-40"),
+    for spec, frame, prefix in [
+        (sheet1_spec, sheet1, f"{name}-g"),
+        (sheet2_spec, sheet2, f"{name}-a"),
     ]:
-        rows = _sheet_rows(sheet, prefix)
-        rows.select(SHEET_COLUMNS).write_csv(out / f"{stem}.csv")
-        rows.select("pair_id", pl.col("armm_confidence").alias("confidence"), "band").write_csv(
-            out / f"{stem}-key.csv"
+        rows = _sheet_rows(frame, prefix)
+        annotation_sheets.write_sheet(
+            rows.select(SHEET_COLUMNS),
+            rows.select("pair_id", pl.col("armm_confidence").alias("confidence"), "band"),
+            out,
+            name,
+            spec.stem,
         )
     print(counts)
     return counts

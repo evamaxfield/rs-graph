@@ -8,9 +8,7 @@ import gzip
 import json
 import random
 import re
-import threading
 import time
-import traceback
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -24,8 +22,8 @@ from sci_soft_models import binary_article_repo_em, dev_author_em
 from tqdm import tqdm
 
 from .. import types
-from ..utils import code_host_parsing
-from . import pwc_unofficial
+from . import annotation_sheets
+from . import new_source_utils as nsu
 
 ###############################################################################
 
@@ -33,8 +31,8 @@ SOURCE_NAME = "pmc-github"
 DEFAULT_SAMPLE_SIZE = 1000
 DEFAULT_SEED = 20261221
 DEFAULT_SCAN_SIZE = 30000
-DEFAULT_RS_GRAPH_FULL_DIR = "rs-graph-v2-hf-upload/full"
-ARMM_THRESHOLD = 0.9994
+DEFAULT_RS_GRAPH_FULL_DIR = nsu.DEFAULT_RS_GRAPH_FULL_DIR
+ARMM_THRESHOLD = nsu.ARMM_THRESHOLD
 S3_BASE_URL = "https://pmc-oa-opendata.s3.amazonaws.com"
 DEFAULT_CACHE_DIR = "cache"
 FETCH_WORKERS = 16
@@ -42,7 +40,7 @@ FETCH_TIMEOUT_SECONDS = 60
 CONTEXT_CHARS = 200
 AVAILABILITY_SECTIONS = ("availability_statement", "code_availability", "data_availability")
 
-PairKey = tuple[str, str]
+PairKey = nsu.PairKey
 Element = etree._Element
 
 GITHUB_URL_PATTERN = re.compile(
@@ -133,13 +131,9 @@ def scan_frame(versions: list[str], scan_size: int, seed: int) -> list[str]:
 ###############################################################################
 # Step 3: cached fetch from the public bucket
 
-_thread_local = threading.local()
-
 
 def _session() -> requests.Session:
-    if not hasattr(_thread_local, "session"):
-        _thread_local.session = requests.Session()
-    return _thread_local.session
+    return nsu.thread_session()
 
 
 @backoff.on_exception(backoff.expo, requests.RequestException, max_tries=3)
@@ -167,9 +161,7 @@ def fetch_xml(version: str, cache_dir: Path) -> bytes | None:
         return gzip.decompress(xml_path.read_bytes())
     xml = _get(f"{S3_BASE_URL}/{version}/{version}.xml")
     if xml is not None:
-        tmp_path = xml_path.with_suffix(".tmp")
-        tmp_path.write_bytes(gzip.compress(xml))
-        tmp_path.replace(xml_path)
+        nsu.write_atomic(xml_path, gzip.compress(xml))
     return xml
 
 
@@ -316,34 +308,7 @@ def extract_github_links(xml_bytes: bytes) -> list[dict[str, str]]:
 
 def parse_links(hits: list[dict[str, str]]) -> list[dict[str, str | None]]:
     """Run each URL through the code host parser and record how it went."""
-    out: list[dict[str, str | None]] = []
-    for hit in hits:
-        url = re.split(r"[?#]", hit["url"])[0]
-        owner: str | None = None
-        name: str | None = None
-        try:
-            parsed = code_host_parsing.parse_code_host_url(url)
-        except ValueError:
-            status = "error"
-        else:
-            owner, name = parsed.owner, parsed.name
-            if parsed.host != "github":
-                status = "not_github"
-            elif owner and name:
-                status = "ok"
-            else:
-                status = "owner_only"
-        ok = status == "ok"
-        out.append(
-            {
-                **hit,
-                "parse_status": status,
-                "repo_owner": owner if ok else None,
-                "repo_name": name if ok else None,
-                "repo_identifier": f"{owner}/{name}".lower() if ok else None,
-            }
-        )
-    return out
+    return nsu.parse_links(hits)
 
 
 ###############################################################################
@@ -363,11 +328,7 @@ def _xml_doi_and_year(root: Element) -> tuple[str | None, int | None]:
     return doi, year
 
 
-def _clean_doi(doi: Any) -> str | None:
-    if not isinstance(doi, str):
-        return None
-    cleaned = re.sub(r"^https?://(dx\.)?doi\.org/", "", doi.strip().lower())
-    return cleaned or None
+_clean_doi = nsu.clean_doi
 
 
 def _scan_one(version: str, cache_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -493,7 +454,7 @@ def sample_articles(
     )
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
 
-    kept = pwc_unofficial.drop_existing_rs_graph_pairs(
+    kept = nsu.drop_existing_rs_graph_pairs(
         pairs, rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR
     )
     stats = {
@@ -533,10 +494,10 @@ def run_sample(
         stats.update(sample_stats)
     pair_rows = pairs.to_dicts()
 
-    articles = pwc_unofficial._fetch_articles(
+    articles = nsu.fetch_articles(
         sorted({row["doi"] for row in pair_rows}), open_alex_tokens_file, cache_path
     )
-    repos = pwc_unofficial._fetch_repos(
+    repos = nsu.fetch_repos(
         sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
         github_tokens_file,
         cache_path,
@@ -555,31 +516,21 @@ def run_sample(
         elif isinstance(repo_result, types.ErrorResult):
             errors[key] = repo_result
         else:
-            try:
-                armm_inputs[key] = pwc_unofficial._build_armm_input(article_result, repo_result)
-                adamm_inputs[key] = pwc_unofficial._build_adamm_input(
-                    article_result, repo_result
-                )
-                fields = pwc_unofficial._enriched_fields(
-                    {"arxiv_id": ""}, article_result, repo_result
-                )
-                fields.pop("readme_mentions_arxiv_id", None)
-                enriched[key] = fields
-            except Exception as e:
-                errors[key] = types.ErrorResult(
-                    source=SOURCE_NAME,
-                    step="build-model-inputs",
-                    identifier=f"{key[0]} {key[1]}",
-                    error=str(e),
-                    traceback=traceback.format_exc(),
-                )
+            built = nsu.build_model_inputs(
+                key, article_result, repo_result, SOURCE_NAME, with_adamm=True
+            )
+            if isinstance(built, types.ErrorResult):
+                errors[key] = built
+            else:
+                armm_inputs[key] = built.armm
+                if built.adamm is not None:
+                    adamm_inputs[key] = built.adamm
+                enriched[key] = built.fields
     print(f"Enriched ok: {len(enriched)}; enrichment errors: {len(errors)}")
 
     scores: dict[str, dict[PairKey, dict[str, Any]]] = {"armm": {}, "adamm": {}}
     if armm_inputs:
-        scores = pwc_unofficial.score_pairs(
-            armm_inputs, adamm_inputs, use_coiled, coiled_region
-        )
+        scores = nsu.score_pairs(armm_inputs, adamm_inputs, use_coiled, coiled_region)
 
     rows: list[dict[str, Any]] = []
     for row in pair_rows:
@@ -602,7 +553,7 @@ def run_sample(
                 "armm_model_version": armm["model_version"] if armm else None,
                 "adamm_max_confidence": adamm_max,
                 "adamm_any_match_097": (
-                    adamm_max is not None and adamm_max >= pwc_unofficial.ADAMM_MATCH_THRESHOLD
+                    adamm_max is not None and adamm_max >= nsu.ADAMM_MATCH_THRESHOLD
                     if adamm
                     else None
                 ),
@@ -799,24 +750,23 @@ def add_primary_and_alternate_dois(
 # Annotation sheets for Eva
 
 
-SHEET_SIZE = 40
-BAND_SIZE = 20
-SHEET2_BANDS = [("0.999-0.9994", 0.999, ARMM_THRESHOLD), ("0.99-0.999", 0.99, 0.999)]
-SHEET_COLUMNS = [
-    "pair_id",
-    "primary_doi",
-    "alternate_doi",
-    "doi_url",
-    "article_url",
-    "title",
-    "year",
-    "repo_url",
-    "original_link_url",
-    "link_sections",
-    "link_context",
-    "label",
-    "notes",
-]
+SHEET_COLUMNS = annotation_sheets.SHEET_COLUMNS
+SHEET1 = annotation_sheets.SheetSpec(
+    stem="sheet1-general-40",
+    bands=(annotation_sheets.GENERAL_BAND,),
+    pool=None,
+    sort_by=None,
+    shuffle_draw=False,
+    mix=False,
+)
+SHEET2 = annotation_sheets.SheetSpec(
+    stem="sheet2-availability-40",
+    bands=annotation_sheets.NEAR_MISS_BANDS,
+    pool=annotation_sheets.AVAILABILITY_POOL,
+    sort_by=None,
+    shuffle_draw=False,
+    mix=True,
+)
 
 
 def _sheet_rows(df: pl.DataFrame, prefix: str) -> pl.DataFrame:
@@ -857,33 +807,27 @@ def make_annotation_sheets(
     matches = scored.filter(pl.col("enrichment_ok") & (pl.col("armm_label") == "match")).sort(
         "doi", "repo_identifier"
     )
-    confidence = pl.col("armm_confidence")
-
-    passing = matches.filter(confidence >= ARMM_THRESHOLD)
-    general = passing.sample(n=min(SHEET_SIZE, passing.height), seed=seed).with_columns(
-        pl.lit(">=0.9994").alias("band")
-    )
-    availability = matches.filter(pl.col("in_availability_statement"))
-    band_frames: list[pl.DataFrame] = []
-    counts: dict[str, int] = {"sheet1 >=0.9994": general.height}
-    for name, low, high in SHEET2_BANDS:
-        band = availability.filter((confidence >= low) & (confidence < high))
-        if band.height < BAND_SIZE:
-            print(f"Band {name} has only {band.height} pairs; taking all of them")
-        band = band.sample(n=min(BAND_SIZE, band.height), seed=seed)
-        band_frames.append(band.with_columns(pl.lit(name).alias("band")))
-        counts[f"sheet2 {name}"] = band.height
-    near_misses = pl.concat(band_frames).sample(fraction=1.0, seed=seed, shuffle=True)
+    general, general_counts = annotation_sheets.draw_sheet(matches, SHEET1, seed)
+    near_misses, near_counts = annotation_sheets.draw_sheet(matches, SHEET2, seed)
+    counts: dict[str, int] = {"sheet1 >=0.9994": general_counts[">=0.9994"]}
+    for band in SHEET2.bands:
+        pool_size = near_counts[f"{band.label}_pool"]
+        if pool_size < band.size:
+            print(f"Band {band.label} has only {pool_size} pairs; taking all of them")
+        counts[f"sheet2 {band.label}"] = near_counts[band.label]
 
     cache_path = Path(cache_dir) if cache_dir else None
-    for sheet, frame, prefix in [
-        ("sheet1-general-40", general, f"{source}-g"),
-        ("sheet2-availability-40", near_misses, f"{source}-a"),
+    for spec, frame, prefix in [
+        (SHEET1, general, f"{source}-g"),
+        (SHEET2, near_misses, f"{source}-a"),
     ]:
         rows = _sheet_rows(add_primary_and_alternate_dois(frame, cache_path), prefix)
-        rows.select(SHEET_COLUMNS).write_csv(out_path / f"eva-annotation-{source}-{sheet}.csv")
-        rows.select("pair_id", "confidence", "band").write_csv(
-            out_path / f"eva-annotation-{source}-{sheet}-key.csv"
+        annotation_sheets.write_sheet(
+            rows.select(SHEET_COLUMNS),
+            rows.select(annotation_sheets.KEY_COLUMNS),
+            out_path,
+            source,
+            spec.stem,
         )
     print(f"Annotation sheet rows: {counts}")
     return counts

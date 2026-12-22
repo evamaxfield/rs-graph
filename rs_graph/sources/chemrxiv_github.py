@@ -17,15 +17,17 @@ import backoff
 import polars as pl
 import requests
 
-from . import pmc_github, pwc_unofficial
+from .. import types
+from . import new_source_utils as nsu
+from . import pmc_github
 
 ###############################################################################
 
 SOURCE_NAME = "chemrxiv-github"
 DEFAULT_SAMPLE_SIZE = 1000
 DEFAULT_SEED = 20261222
-DEFAULT_RS_GRAPH_FULL_DIR = "rs-graph-v2-hf-upload/full"
-ARMM_THRESHOLD = 0.9994
+DEFAULT_RS_GRAPH_FULL_DIR = nsu.DEFAULT_RS_GRAPH_FULL_DIR
+ARMM_THRESHOLD = nsu.ARMM_THRESHOLD
 CHEMRXIV_DOI_PREFIX = "10.26434"
 OPENALEX_CHEMRXIV_SOURCE = "S4393918830"
 CROSSREF_WORKS_URL = f"https://api.crossref.org/prefixes/{CHEMRXIV_DOI_PREFIX}/works"
@@ -287,7 +289,7 @@ def links_from_pdf(pdf_bytes: bytes) -> list[dict[str, str]]:
 
 def scan_pdf_dir(pdf_dir: Path, works: pl.DataFrame) -> pl.DataFrame:
     """Scan local PDFs named <safe doi>.pdf; the files must come from an approved route."""
-    by_name = {pwc_unofficial._safe_name(doi): doi for doi in works["doi"].to_list()}
+    by_name = {nsu.safe_name(doi): doi for doi in works["doi"].to_list()}
     rows: list[dict[str, Any]] = []
     for path in sorted(pdf_dir.glob("*.pdf")):
         doi = by_name.get(path.stem)
@@ -360,12 +362,12 @@ def build_pairs(
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
 
     # RS-Graph may hold the preprint under its base DOI or its journal DOI
-    kept = pwc_unofficial.drop_existing_rs_graph_pairs(
+    kept = nsu.drop_existing_rs_graph_pairs(
         pairs, rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR
     )
     for column in ("base_doi", "published_doi"):
         alt = kept.select(pl.col(column).alias("doi"), "repo_identifier").drop_nulls()
-        known = pwc_unofficial.drop_existing_rs_graph_pairs(
+        known = nsu.drop_existing_rs_graph_pairs(
             alt, rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR
         )
         dropped = alt.join(
@@ -397,19 +399,19 @@ def enrich_pairs(
     """Fetch OpenAlex and GitHub data; try the version DOI, then the base DOI, in OpenAlex."""
     rows = pairs.to_dicts()
     tried = sorted({r["doi"] for r in rows})
-    articles = pwc_unofficial._fetch_articles(tried, open_alex_tokens_file, cache_dir)
+    articles = nsu.fetch_articles(tried, open_alex_tokens_file, cache_dir)
     retry = sorted(
         {
             r["base_doi"]
             for r in rows
-            if isinstance(articles[r["doi"]], pwc_unofficial.types.ErrorResult)
+            if isinstance(articles[r["doi"]], types.ErrorResult)
             and r["base_doi"]
             and r["base_doi"] != r["doi"]
         }
     )
     if retry:
-        articles.update(pwc_unofficial._fetch_articles(retry, open_alex_tokens_file, cache_dir))
-    repos = pwc_unofficial._fetch_repos(
+        articles.update(nsu.fetch_articles(retry, open_alex_tokens_file, cache_dir))
+    repos = nsu.fetch_repos(
         sorted({(r["repo_owner"], r["repo_name"]) for r in rows}), github_tokens_file, cache_dir
     )
 
@@ -417,19 +419,16 @@ def enrich_pairs(
     for row in rows:
         article = articles[row["doi"]]
         doi_used = row["doi"]
-        if (
-            isinstance(article, pwc_unofficial.types.ErrorResult)
-            and row["base_doi"] in articles
-        ):
+        if isinstance(article, types.ErrorResult) and row["base_doi"] in articles:
             article, doi_used = articles[row["base_doi"]], row["base_doi"]
         repo = repos[row["repo_identifier"]]
         record: dict[str, Any] = {**row, "openalex_doi_used": doi_used}
-        if isinstance(article, pwc_unofficial.types.ErrorResult):
+        if isinstance(article, types.ErrorResult):
             record.update(enrichment_ok=False, error_step=article.step, error=article.error)
-        elif isinstance(repo, pwc_unofficial.types.ErrorResult):
+        elif isinstance(repo, types.ErrorResult):
             record.update(enrichment_ok=False, error_step=repo.step, error=repo.error)
         else:
-            fields = pwc_unofficial._enriched_fields({"arxiv_id": ""}, article, repo)
+            fields = nsu.enriched_fields({"arxiv_id": ""}, article, repo)
             fields.pop("readme_mentions_arxiv_id", None)
             record.update(enrichment_ok=True, error_step=None, error=None, **fields)
         out.append(record)
@@ -440,19 +439,15 @@ def enrich_pairs(
 
 def export_armm_inputs(enriched: pl.DataFrame, cache_dir: Path, out_path: Path) -> int:
     """Write ARMM input strings as JSON lines from the enrichment caches, to score remotely."""
-    from sci_soft_models.binary_article_repo_em import main as armm
-
     count = 0
     with open(out_path, "w") as f:
         for row in enriched.filter(pl.col("enrichment_ok")).iter_rows(named=True):
-            doi = pwc_unofficial._safe_name(row["openalex_doi_used"])
-            repo = pwc_unofficial._safe_name(row["repo_identifier"])
+            doi = nsu.safe_name(row["openalex_doi_used"])
+            repo = nsu.safe_name(row["repo_identifier"])
             article = pickle.loads((cache_dir / "articles" / f"{doi}.pkl").read_bytes())
             github = pickle.loads((cache_dir / "repos" / f"{repo}.pkl").read_bytes())
-            pair = pwc_unofficial._build_armm_input(article, github)
-            text = armm._prepare_input(
-                pair.article_details, pair.repository_details, model_choice="optimized"
-            )
+            pair = nsu.build_armm_input(article, github)
+            text = nsu.armm_input_text(pair)
             key = {"doi": row["doi"], "repo_identifier": row["repo_identifier"]}
             f.write(json.dumps({**key, "text": text}) + "\n")
             count += 1

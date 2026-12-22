@@ -6,9 +6,7 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 import time
-import traceback
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,6 +16,8 @@ import backoff
 import polars as pl
 import requests
 from tqdm import tqdm
+
+from . import new_source_utils as nsu
 
 # Imported lazily so the scan and scoring steps run without sci-soft-models installed
 if TYPE_CHECKING:
@@ -35,12 +35,12 @@ FETCH_TIMEOUT_SECONDS = 120
 MAX_PDF_BYTES = 150 * 1024 * 1024
 CONTEXT_CHARS = 200
 HEADING_MAX_CHARS = 70
-DEFAULT_RS_GRAPH_FULL_DIR = "rs-graph-v2-hf-upload/full"
-ARMM_THRESHOLD = 0.9994
+DEFAULT_RS_GRAPH_FULL_DIR = nsu.DEFAULT_RS_GRAPH_FULL_DIR
+ARMM_THRESHOLD = nsu.ARMM_THRESHOLD
 AVAILABILITY_SECTIONS = ("availability_statement", "code_availability", "data_availability")
 PLATFORM_SECTION = "platform_supplementary_link"
 
-PairKey = tuple[str, str]
+PairKey = nsu.PairKey
 
 GITHUB_URL_PATTERN = re.compile(
     r"(?<![A-Za-z0-9@])(?:https?://)?(?:www\.)?"
@@ -140,11 +140,7 @@ ARTICLES_SCHEMA: dict[str, Any] = {
 # Step 1: preprint list from the Janeway API
 
 
-def _clean_doi(doi: Any) -> str | None:
-    if not isinstance(doi, str):
-        return None
-    cleaned = re.sub(r"^https?://(dx\.)?doi\.org/", "", doi.strip().lower())
-    return cleaned or None
+_clean_doi = nsu.clean_doi
 
 
 def load_preprints(cache_dir: Path, refresh: bool = False) -> list[dict[str, Any]]:
@@ -185,15 +181,9 @@ def _pdf_urls(record: dict[str, Any]) -> list[str]:
 ###############################################################################
 # Step 2: cached PDF fetch
 
-_thread_local = threading.local()
-
 
 def _session() -> requests.Session:
-    if not hasattr(_thread_local, "session"):
-        session = requests.Session()
-        session.headers["User-Agent"] = USER_AGENT
-        _thread_local.session = session
-    return _thread_local.session
+    return nsu.thread_session(USER_AGENT)
 
 
 @backoff.on_exception(backoff.expo, requests.RequestException, max_tries=4)
@@ -215,9 +205,7 @@ def fetch_pdf(pk: int, url: str, cache_dir: Path) -> bytes | None:
         return path.read_bytes()
     content = _get(url)
     if content is not None:
-        tmp_path = path.with_suffix(".tmp")
-        tmp_path.write_bytes(content)
-        tmp_path.replace(path)
+        nsu.write_atomic(path, content)
     return content
 
 
@@ -364,38 +352,7 @@ def extract_github_links(pdf_bytes: bytes) -> tuple[list[dict[str, Any]], int]:
 
 def parse_links(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Run each URL through the code host parser and record how it went."""
-    from ..utils import code_host_parsing
-
-    out: list[dict[str, Any]] = []
-    for hit in hits:
-        url = re.split(r"[?#]", hit["url"])[0]
-        owner: str | None = None
-        name: str | None = None
-        try:
-            parsed = code_host_parsing.parse_code_host_url(url)
-        except ValueError:
-            status = "error"
-        else:
-            owner, name = parsed.owner, parsed.name
-            if parsed.host != "github":
-                status = "not_github"
-            elif owner and name:
-                status = "ok"
-            else:
-                status = "owner_only"
-        ok = status == "ok"
-        if ok and name and name.lower().endswith(".git"):
-            name = name[:-4]
-        out.append(
-            {
-                **hit,
-                "parse_status": status,
-                "repo_owner": owner if ok else None,
-                "repo_name": name if ok else None,
-                "repo_identifier": f"{owner}/{name}".lower() if ok else None,
-            }
-        )
-    return out
+    return nsu.parse_links(hits, strip_git_suffix=True)
 
 
 ###############################################################################
@@ -625,13 +582,12 @@ def enrich_pairs(
 ) -> tuple[dict[PairKey, Any], dict[PairKey, dict[str, Any]], dict[PairKey, types.ErrorResult]]:
     """Fetch OpenAlex and GitHub data for each pair and build the ARMM inputs."""
     from .. import types
-    from . import pwc_unofficial
 
     rows = pairs.to_dicts()
-    articles = pwc_unofficial._fetch_articles(
+    articles = nsu.fetch_articles(
         sorted({row["doi"] for row in rows}), open_alex_tokens_file, cache_dir
     )
-    repos = pwc_unofficial._fetch_repos(
+    repos = nsu.fetch_repos(
         sorted({(row["repo_owner"], row["repo_name"]) for row in rows}),
         github_tokens_file,
         cache_dir,
@@ -650,40 +606,21 @@ def enrich_pairs(
         if isinstance(repo_result, types.ErrorResult):
             errors[key] = repo_result
             continue
-        try:
-            armm_inputs[key] = pwc_unofficial._build_armm_input(article_result, repo_result)
-            fields = pwc_unofficial._enriched_fields(
-                {"arxiv_id": ""}, article_result, repo_result
-            )
-            fields.pop("readme_mentions_arxiv_id", None)
-            enriched[key] = fields
-        except Exception as e:
-            errors[key] = types.ErrorResult(
-                source=SOURCE_NAME,
-                step="build-model-inputs",
-                identifier=f"{key[0]} {key[1]}",
-                error=str(e),
-                traceback=traceback.format_exc(),
-            )
+        built = nsu.build_model_inputs(key, article_result, repo_result, SOURCE_NAME)
+        if isinstance(built, types.ErrorResult):
+            errors[key] = built
+        else:
+            armm_inputs[key] = built.armm
+            enriched[key] = built.fields
     print(f"Enriched ok: {len(enriched)}; enrichment errors: {len(errors)}")
     return armm_inputs, enriched, errors
 
 
 def build_armm_texts(armm_inputs: dict[PairKey, Any]) -> pl.DataFrame:
     """Format each pair's ARMM input string exactly as sci-soft-models does."""
-    from sci_soft_models.binary_article_repo_em import main as armm_main
-
     return pl.DataFrame(
         [
-            {
-                "doi": doi,
-                "repo_identifier": repo,
-                "text": armm_main._prepare_input(
-                    article_details=pair.article_details,
-                    repository_details=pair.repository_details,
-                    model_choice="optimized",
-                ),
-            }
+            {"doi": doi, "repo_identifier": repo, "text": nsu.armm_input_text(pair)}
             for (doi, repo), pair in armm_inputs.items()
         ],
         schema={"doi": pl.String, "repo_identifier": pl.String, "text": pl.String},
@@ -712,16 +649,12 @@ def scores_from_table(scored_texts: pl.DataFrame) -> dict[PairKey, dict[str, Any
     from sci_soft_models import binary_article_repo_em
 
     details = binary_article_repo_em.get_model_details("optimized")
-    out: dict[PairKey, dict[str, Any]] = {}
-    for row in scored_texts.to_dicts():
-        is_match = row["armm_raw_label"] == "match"
-        out[(row["doi"], row["repo_identifier"])] = {
-            "label": "match" if is_match else "no-match",
-            "confidence": row["armm_raw_score"] if is_match else None,
-            "model_name": details.name,
-            "model_version": details.version,
-        }
-    return out
+    return {
+        (row["doi"], row["repo_identifier"]): nsu.armm_result(
+            row["armm_raw_label"], row["armm_raw_score"], details.name, details.version
+        )
+        for row in scored_texts.to_dicts()
+    }
 
 
 def assemble(

@@ -138,6 +138,7 @@ HITS_SCHEMA: dict[str, Any] = {
 ###############################################################################
 # Step 1: metadata harvest from the OSF API
 
+# Local copy: this file loads by path, so it cannot import new_source_utils at the top
 _thread_local = threading.local()
 
 
@@ -197,6 +198,7 @@ def _fetch_page(page: int, cache_dir: Path) -> dict[str, Any]:
     return data
 
 
+# Local copy of new_source_utils.clean_doi, for the same reason as the session above
 def _strip_doi(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -898,14 +900,14 @@ def enrich(
 ) -> tuple[pl.DataFrame, dict[PairKey, Any]]:
     """Fetch OpenAlex (preprint DOI, then published DOI) and GitHub data; build ARMM inputs."""
     from .. import types
-    from . import pwc_unofficial
+    from . import new_source_utils as nsu
 
     rows = pairs.to_dicts()
     dois = sorted(
         {d for r in rows for d in _doi_variants(r["preprint_doi"], r["published_doi"])}
     )
-    articles = pwc_unofficial._fetch_articles(dois, open_alex_tokens_file, cache_dir)
-    repos = pwc_unofficial._fetch_repos(
+    articles = nsu.fetch_articles(dois, open_alex_tokens_file, cache_dir)
+    repos = nsu.fetch_repos(
         sorted({(r["repo_owner"], r["repo_name"]) for r in rows}), github_tokens_file, cache_dir
     )
 
@@ -926,11 +928,10 @@ def enrich(
         elif isinstance(repo_result, types.ErrorResult):
             record["error_step"] = repo_result.step
         else:
+            # Kept local: the error is stored as a truncated message in error_step
             try:
-                armm_inputs[key] = pwc_unofficial._build_armm_input(article_result, repo_result)
-                fields = pwc_unofficial._enriched_fields(
-                    {"arxiv_id": ""}, article_result, repo_result
-                )
+                armm_inputs[key] = nsu.build_armm_input(article_result, repo_result)
+                fields = nsu.enriched_fields({"arxiv_id": ""}, article_result, repo_result)
                 fields.pop("readme_mentions_arxiv_id", None)
                 record.update(fields)
             except Exception as e:
@@ -951,18 +952,10 @@ ARMM_HF_MODEL = "evamxb/binary-article-repo-em-clf-optimized"
 
 def armm_input_texts(armm_inputs: dict[PairKey, Any]) -> list[dict[str, str]]:
     """On the Mac: format each pair's ARMM input string exactly as sci_soft_models does."""
-    from sci_soft_models.binary_article_repo_em import main as armm_main
+    from rs_graph.sources import new_source_utils as nsu
 
     return [
-        {
-            "preprint_id": key[0],
-            "repo_identifier": key[1],
-            "text": armm_main._prepare_input(
-                article_details=pair.article_details,
-                repository_details=pair.repository_details,
-                model_choice="optimized",
-            ),
-        }
+        {"preprint_id": key[0], "repo_identifier": key[1], "text": nsu.armm_input_text(pair)}
         for key, pair in armm_inputs.items()
     ]
 
@@ -1040,11 +1033,6 @@ def with_primary_doi(pairs: pl.DataFrame) -> pl.DataFrame:
 ###############################################################################
 # Step 6 (local): annotation sheets for Eva
 
-SHEET_BANDS = {
-    "sheet1-general": [(ARMM_THRESHOLD, 1.01, 40)],
-    "sheet2-availability": [(0.999, ARMM_THRESHOLD, 20), (0.99, 0.999, 20)],
-}
-
 
 def _sheet_row(row: dict[str, Any], pair_id: str) -> dict[str, Any]:
     primary = row["primary_doi"]
@@ -1079,25 +1067,36 @@ def make_annotation_sheets(
     OSF data-links field), 20 at 0.999-0.9994 and 20 at 0.99-0.999. A short band is taken
     whole and not filled from other bands.
     """
+    from rs_graph.sources import annotation_sheets
+
     review_dir = Path(review_dir)
     scored = with_primary_doi(pl.read_parquet(scored_pairs_path)).filter(
         pl.col("enrichment_ok") & (pl.col("armm_label") == "match")
     )
+    sort_by = ("preprint_id", "repo_identifier")
+    specs = {
+        "sheet1-general": annotation_sheets.SheetSpec(
+            stem="sheet1-general-40",
+            bands=(annotation_sheets.Band("0.9994-1.0", ARMM_THRESHOLD, 1.01, 40),),
+            pool=None,
+            sort_by=sort_by,
+            shuffle_draw=True,
+            mix=True,
+        ),
+        "sheet2-availability": annotation_sheets.SheetSpec(
+            stem="sheet2-availability-40",
+            bands=annotation_sheets.NEAR_MISS_BANDS,
+            pool=annotation_sheets.AVAILABILITY_POOL,
+            sort_by=sort_by,
+            shuffle_draw=True,
+            mix=True,
+        ),
+    }
     counts: dict[str, dict[str, int]] = {}
-    for sheet, bands in SHEET_BANDS.items():
-        pool = scored
-        if sheet == "sheet2-availability":
-            pool = scored.filter(pl.col("in_availability_statement"))
-        picked = []
-        for low, high, n in bands:
-            band = pool.filter(
-                (pl.col("armm_confidence") >= low) & (pl.col("armm_confidence") < high)
-            ).sort("preprint_id", "repo_identifier")
-            take = band.sample(n=min(n, len(band)), seed=seed, shuffle=True)
-            label = f"{low}-{min(high, 1.0)}"
-            picked.append(take.with_columns(pl.lit(label).alias("band")))
-            counts.setdefault(sheet, {})[label] = len(take)
-        rows = pl.concat(picked).sample(fraction=1.0, seed=seed, shuffle=True).to_dicts()
+    for sheet, spec in specs.items():
+        drawn, drawn_counts = annotation_sheets.draw_sheet(scored, spec, seed)
+        counts[sheet] = {band.label: drawn_counts[band.label] for band in spec.bands}
+        rows = drawn.to_dicts()
         prefix = "g" if sheet == "sheet1-general" else "a"
         sheet_rows, key_rows = [], []
         for i, row in enumerate(rows, start=1):
@@ -1112,9 +1111,9 @@ def make_annotation_sheets(
                     "band": row["band"],
                 }
             )
-        stem = f"eva-annotation-{PROVIDER}-{sheet}-40"
-        pl.DataFrame(sheet_rows).write_csv(review_dir / f"{stem}.csv")
-        pl.DataFrame(key_rows).write_csv(review_dir / f"{stem}-key.csv")
+        annotation_sheets.write_sheet(
+            pl.DataFrame(sheet_rows), pl.DataFrame(key_rows), review_dir, PROVIDER, spec.stem
+        )
     return counts
 
 

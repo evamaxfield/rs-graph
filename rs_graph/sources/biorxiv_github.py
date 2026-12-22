@@ -8,7 +8,6 @@ import gzip
 import io
 import random
 import threading
-import traceback
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -20,7 +19,8 @@ import requests
 from tqdm import tqdm
 
 from .. import types
-from . import pmc_github, pwc_unofficial
+from . import annotation_sheets, pmc_github
+from . import new_source_utils as nsu
 
 ###############################################################################
 
@@ -31,15 +31,15 @@ BUCKET_REGION = "us-east-1"
 DEFAULT_SAMPLE_SIZE = 1000
 DEFAULT_SEED = 20261222
 DEFAULT_SCAN_SIZE = 8000
-DEFAULT_RS_GRAPH_FULL_DIR = "rs-graph-v2-hf-upload/full"
-ARMM_THRESHOLD = 0.9994
+DEFAULT_RS_GRAPH_FULL_DIR = nsu.DEFAULT_RS_GRAPH_FULL_DIR
+ARMM_THRESHOLD = nsu.ARMM_THRESHOLD
 FETCH_WORKERS = 32
 RANGE_BLOCK_BYTES = 256 * 1024
 BIORXIV_API = "https://api.biorxiv.org/details"
 API_WORKERS = 4
 API_TIMEOUT_SECONDS = 30
 
-PairKey = tuple[str, str]
+PairKey = nsu.PairKey
 
 ARTICLES_SCHEMA: dict[str, Any] = {
     "meca_key": pl.String,
@@ -169,7 +169,7 @@ def fetch_jats(key: str, size: int, cache_dir: Path) -> bytes | None:
     """Fetch and cache one MECA's JATS XML (gzip), reading only the bytes it needs."""
     xml_dir = cache_dir / "xml"
     xml_dir.mkdir(parents=True, exist_ok=True)
-    xml_path = xml_dir / f"{pwc_unofficial._safe_name(key)}.xml.gz"
+    xml_path = xml_dir / f"{nsu.safe_name(key)}.xml.gz"
     if xml_path.exists():
         return gzip.decompress(xml_path.read_bytes())
 
@@ -182,9 +182,7 @@ def fetch_jats(key: str, size: int, cache_dir: Path) -> bytes | None:
             xml = zf.read(member)
     except zipfile.BadZipFile:
         return None
-    tmp_path = xml_path.with_suffix(".tmp")
-    tmp_path.write_bytes(gzip.compress(xml))
-    tmp_path.replace(xml_path)
+    nsu.write_atomic(xml_path, gzip.compress(xml))
     return xml
 
 
@@ -305,10 +303,8 @@ def fetch_published_dois(dois: list[str], cache_dir: Path | None) -> dict[str, s
     """Return each preprint DOI's published journal DOI, or None if not published (yet)."""
 
     def _one(doi: str) -> str | None:
-        path = (
-            cache_dir / "api" / f"{pwc_unofficial._safe_name(doi)}.pkl" if cache_dir else None
-        )
-        records = pwc_unofficial._run_cached(path, lambda: _api_details(doi))
+        path = cache_dir / "api" / f"{nsu.safe_name(doi)}.pkl" if cache_dir else None
+        records = nsu.run_cached(path, lambda: _api_details(doi))
         published = [
             r.get("published") for r in records if r.get("published") not in (None, "", "NA")
         ]
@@ -326,32 +322,7 @@ def fetch_published_dois(dois: list[str], cache_dir: Path | None) -> dict[str, s
 
 
 def _existing_pairs(full_dir: Path) -> pl.DataFrame:
-    documents = pl.read_parquet(full_dir / "document.parquet", columns=["id", "doi"])
-    repositories = pl.read_parquet(
-        full_dir / "repository.parquet", columns=["id", "owner", "name"]
-    )
-    links = pl.read_parquet(
-        full_dir / "document_repository_link.parquet", columns=["document_id", "repository_id"]
-    )
-    return (
-        links.join(
-            documents.select(
-                pl.col("id").alias("document_id"), pl.col("doi").str.to_lowercase()
-            ),
-            on="document_id",
-        )
-        .join(
-            repositories.select(
-                pl.col("id").alias("repository_id"),
-                (pl.col("owner") + "/" + pl.col("name"))
-                .str.to_lowercase()
-                .alias("repo_identifier"),
-            ),
-            on="repository_id",
-        )
-        .select("doi", "repo_identifier")
-        .unique()
-    )
+    return nsu.load_existing_pairs(full_dir)
 
 
 def sample_articles(
@@ -451,16 +422,14 @@ def prepare_pairs(
     cache_dir: Path | None = None,
 ) -> tuple[pl.DataFrame, dict[str, int], list[types.ErrorResult]]:
     """Sample, dedup and enrich pairs; return them with the ARMM input text, ready to score."""
-    from sci_soft_models.binary_article_repo_em import main as armm_main
-
     pairs, stats = sample_articles(
         articles_df, hits_df, sample_size, seed, rs_graph_full_dir, cache_dir
     )
     pair_rows = pairs.to_dicts()
-    articles = pwc_unofficial._fetch_articles(
+    articles = nsu.fetch_articles(
         sorted({row["doi"] for row in pair_rows}), open_alex_tokens_file, cache_dir
     )
-    repos = pwc_unofficial._fetch_repos(
+    repos = nsu.fetch_repos(
         sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
         github_tokens_file,
         cache_dir,
@@ -479,25 +448,14 @@ def prepare_pairs(
         elif isinstance(repo_result, types.ErrorResult):
             errors[key] = repo_result
         else:
-            try:
-                armm_input = pwc_unofficial._build_armm_input(article_result, repo_result)
-                text = armm_main._prepare_input(
-                    article_details=armm_input.article_details,
-                    repository_details=armm_input.repository_details,
-                    model_choice="optimized",
-                )
-                fields = pwc_unofficial._enriched_fields(
-                    {"arxiv_id": ""}, article_result, repo_result
-                )
-                fields.pop("readme_mentions_arxiv_id", None)
-            except Exception as e:
-                errors[key] = types.ErrorResult(
-                    source=SOURCE_NAME,
-                    step="build-model-inputs",
-                    identifier=f"{key[0]} {key[1]}",
-                    error=str(e),
-                    traceback=traceback.format_exc(),
-                )
+            built = nsu.build_model_inputs(
+                key, article_result, repo_result, SOURCE_NAME, with_text=True
+            )
+            if isinstance(built, types.ErrorResult):
+                errors[key] = built
+            else:
+                fields = built.fields
+                text = built.text
         error = errors.get(key)
         rows.append(
             {
@@ -595,8 +553,7 @@ def run_sample(
 # Annotation sheets for Eva (blind: confidences go to separate key files)
 
 ANNOTATION_SEED = 20261222
-ANNOTATION_ROWS = 40
-AVAILABILITY_BANDS = (("0.999-0.9994", 0.999, ARMM_THRESHOLD), ("0.99-0.999", 0.99, 0.999))
+ANNOTATION_ROWS = annotation_sheets.SHEET_SIZE
 ANNOTATION_LABELS = "own code | used or cited | unclear"
 
 
@@ -644,36 +601,41 @@ def make_annotation_sheets(
     reconstructed github.com form. A band with too few pairs is taken whole, never topped up.
     """
     scored = pl.read_parquet(scored_path).filter(pl.col("armm_label") == "match")
-    conf = pl.col("armm_confidence")
     out = Path(review_dir)
     out.mkdir(parents=True, exist_ok=True)
-    counts: dict[str, int] = {}
 
-    general = scored.filter(conf >= ARMM_THRESHOLD)
-    general = general.sample(n=min(n_rows, len(general)), seed=seed, shuffle=True)
-    counts[">=0.9994"] = len(general)
-    sheet1, key1 = _annotation_rows(
-        general.with_columns(pl.lit(">=0.9994").alias("band")), "bx-g"
+    sheet1_spec = annotation_sheets.SheetSpec(
+        stem=f"sheet1-general-{n_rows}",
+        bands=(annotation_sheets.Band(">=0.9994", ARMM_THRESHOLD, None, n_rows),),
+        pool=None,
+        sort_by=None,
+        shuffle_draw=True,
+        mix=False,
     )
+    per_band = n_rows // len(annotation_sheets.NEAR_MISS_BANDS)
+    sheet2_spec = annotation_sheets.SheetSpec(
+        stem=f"sheet2-availability-{n_rows}",
+        bands=tuple(
+            annotation_sheets.Band(b.label, b.low, b.high, per_band)
+            for b in annotation_sheets.NEAR_MISS_BANDS
+        ),
+        pool=annotation_sheets.AVAILABILITY_POOL,
+        sort_by=None,
+        shuffle_draw=True,
+        mix=True,
+    )
+    general, general_counts = annotation_sheets.draw_sheet(scored, sheet1_spec, seed)
+    availability, availability_counts = annotation_sheets.draw_sheet(scored, sheet2_spec, seed)
+    counts: dict[str, int] = {">=0.9994": general_counts[">=0.9994"]}
+    for band in sheet2_spec.bands:
+        counts[band.label] = availability_counts[band.label]
 
-    per_band = n_rows // len(AVAILABILITY_BANDS)
-    picks = []
-    for band, low, high in AVAILABILITY_BANDS:
-        pool = scored.filter(
-            pl.col("in_availability_statement") & (conf >= low) & (conf < high)
-        )
-        take = pool.sample(n=min(per_band, len(pool)), seed=seed, shuffle=True)
-        counts[band] = len(take)
-        picks.append(take.with_columns(pl.lit(band).alias("band")))
-    # Shuffle so the bands are mixed in the sheet
-    availability = pl.concat(picks).sample(fraction=1.0, seed=seed, shuffle=True)
-    sheet2, key2 = _annotation_rows(availability, "bx-a")
-
-    stem = f"eva-annotation-{SERVER}"
-    sheet1.write_csv(out / f"{stem}-sheet1-general-{n_rows}.csv")
-    key1.write_csv(out / f"{stem}-sheet1-general-{n_rows}-key.csv")
-    sheet2.write_csv(out / f"{stem}-sheet2-availability-{n_rows}.csv")
-    key2.write_csv(out / f"{stem}-sheet2-availability-{n_rows}-key.csv")
+    for spec, frame, prefix in [
+        (sheet1_spec, general, "bx-g"),
+        (sheet2_spec, availability, "bx-a"),
+    ]:
+        sheet, key = _annotation_rows(frame, prefix)
+        annotation_sheets.write_sheet(sheet, key, out, SERVER, spec.stem)
     print(f"Annotation rows by band: {counts}")
     return counts
 

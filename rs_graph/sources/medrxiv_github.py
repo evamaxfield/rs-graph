@@ -27,7 +27,8 @@ from sci_soft_models import binary_article_repo_em
 from tqdm import tqdm
 
 from .. import types
-from . import pwc_unofficial
+from . import annotation_sheets
+from . import new_source_utils as nsu
 from .pmc_github import (
     ARMM_THRESHOLD,
     AVAILABILITY_SECTIONS,
@@ -43,7 +44,7 @@ from .pmc_github import (
 SOURCE_NAME = "medrxiv-github"
 DEFAULT_SAMPLE_SIZE = 1000
 DEFAULT_SEED = 20261222
-DEFAULT_RS_GRAPH_FULL_DIR = "rs-graph-v2-hf-upload/full"
+DEFAULT_RS_GRAPH_FULL_DIR = nsu.DEFAULT_RS_GRAPH_FULL_DIR
 BUCKET = "medrxiv-src-monthly"
 S3_REGION = "us-east-1"
 S3_PREFIXES = ("Current_Content/", "Back_Content/")
@@ -59,7 +60,7 @@ BUFFER_SIZE = 1 << 16
 XML_MEMBER_PATTERN = re.compile(r"^content/[^/]+\.xml$")
 DIGIT_XML_MEMBER_PATTERN = re.compile(r"^content/\d+\.xml$")
 
-PairKey = tuple[str, str]
+PairKey = nsu.PairKey
 
 OBJECTS_SCHEMA: dict[str, Any] = {
     "key": pl.String,
@@ -207,9 +208,7 @@ def _cached_xml(key: str, size: int, cache_dir: Path) -> bytes | None:
     xml = read_meca_xml(key, size)
     if xml is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_suffix(".tmp")
-        tmp_path.write_bytes(gzip.compress(xml))
-        tmp_path.replace(path)
+        nsu.write_atomic(path, gzip.compress(xml))
     return xml
 
 
@@ -409,27 +408,7 @@ def fetch_medrxiv_metadata(cache_dir: Path, dois: list[str] | None = None) -> pl
 
 
 def _existing_pairs(rs_graph_full_dir: str) -> pl.DataFrame:
-    full_dir = Path(rs_graph_full_dir)
-    documents = pl.read_parquet(full_dir / "document.parquet", columns=["id", "doi"]).rename(
-        {"id": "document_id"}
-    )
-    repositories = pl.read_parquet(
-        full_dir / "repository.parquet", columns=["id", "owner", "name"]
-    ).rename({"id": "repository_id"})
-    links = pl.read_parquet(
-        full_dir / "document_repository_link.parquet", columns=["document_id", "repository_id"]
-    )
-    return (
-        links.join(documents, on="document_id")
-        .join(repositories, on="repository_id")
-        .select(
-            pl.col("doi").str.to_lowercase(),
-            (pl.col("owner") + "/" + pl.col("name"))
-            .str.to_lowercase()
-            .alias("repo_identifier"),
-        )
-        .unique()
-    )
+    return nsu.load_existing_pairs(Path(rs_graph_full_dir))
 
 
 def sample_articles(
@@ -482,7 +461,7 @@ def sample_articles(
     )
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
 
-    kept = pwc_unofficial.drop_existing_rs_graph_pairs(pairs, full_dir)
+    kept = nsu.drop_existing_rs_graph_pairs(pairs, full_dir)
     existing = _existing_pairs(full_dir)
     kept_published = kept.join(
         existing.rename({"doi": "published_doi"}),
@@ -522,7 +501,7 @@ def enrich(
     cache_path = Path(cache_dir)
     pair_rows = pairs_df.to_dicts()
 
-    articles = pwc_unofficial._fetch_articles(
+    articles = nsu.fetch_articles(
         sorted({row["doi"] for row in pair_rows}), open_alex_tokens_file, cache_path
     )
     retry_dois = sorted(
@@ -533,11 +512,9 @@ def enrich(
         }
     )
     published_articles = (
-        pwc_unofficial._fetch_articles(retry_dois, open_alex_tokens_file, cache_path)
-        if retry_dois
-        else {}
+        nsu.fetch_articles(retry_dois, open_alex_tokens_file, cache_path) if retry_dois else {}
     )
-    repos = pwc_unofficial._fetch_repos(
+    repos = nsu.fetch_repos(
         sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
         github_tokens_file,
         cache_path,
@@ -562,21 +539,12 @@ def enrich(
         elif isinstance(repo_result, types.ErrorResult):
             errors[key] = repo_result
         else:
-            try:
-                armm_inputs[key] = pwc_unofficial._build_armm_input(article_result, repo_result)
-                fields = pwc_unofficial._enriched_fields(
-                    {"arxiv_id": ""}, article_result, repo_result
-                )
-                fields.pop("readme_mentions_arxiv_id", None)
-                enriched[key] = fields
-            except Exception as e:
-                errors[key] = types.ErrorResult(
-                    source=SOURCE_NAME,
-                    step="build-model-inputs",
-                    identifier=f"{key[0]} {key[1]}",
-                    error=str(e),
-                    traceback=traceback.format_exc(),
-                )
+            built = nsu.build_model_inputs(key, article_result, repo_result, SOURCE_NAME)
+            if isinstance(built, types.ErrorResult):
+                errors[key] = built
+            else:
+                armm_inputs[key] = built.armm
+                enriched[key] = built.fields
     print(f"Enriched ok: {len(enriched)}; enrichment errors: {len(errors)}")
 
     rows: list[dict[str, Any]] = []
@@ -602,34 +570,16 @@ def score(
     """Score pairs with the ARMM; key -> label, confidence, model_name, model_version."""
     if not armm_inputs:
         return {}
-    return pwc_unofficial.score_pairs(armm_inputs, {}, use_coiled)["armm"]
+    return nsu.score_pairs(armm_inputs, {}, use_coiled)["armm"]
 
 
 ###############################################################################
 # DOIs and annotation sheets
 
 ANNOTATION_SEED = 20261222
-ANNOTATION_ROWS = 40
-ANNOTATION_BAND_ROWS = 20
-ANNOTATION_BANDS = (
-    ("0.999-0.9994", 0.999, ARMM_THRESHOLD),
-    ("0.99-0.999", 0.99, 0.999),
-)
-ANNOTATION_COLUMNS = [
-    "pair_id",
-    "primary_doi",
-    "alternate_doi",
-    "doi_url",
-    "article_url",
-    "title",
-    "year",
-    "repo_url",
-    "original_link_url",
-    "link_sections",
-    "link_context",
-    "label",
-    "notes",
-]
+ANNOTATION_ROWS = annotation_sheets.SHEET_SIZE
+ANNOTATION_BAND_ROWS = annotation_sheets.BAND_SIZE
+ANNOTATION_COLUMNS = annotation_sheets.SHEET_COLUMNS
 
 
 def primary_and_alternate_doi(
@@ -681,31 +631,39 @@ def make_annotation_sheets(
         (pl.col("armm_label") == "match") & confidence.is_not_null()
     ).sort("doi", "repo_identifier")
 
-    passing = matched.filter(confidence >= ARMM_THRESHOLD)
-    sheet1 = passing.sample(min(ANNOTATION_ROWS, len(passing)), seed=seed).with_columns(
-        pl.lit(">=0.9994").alias("band")
+    sheet1_spec = annotation_sheets.SheetSpec(
+        stem="sheet1-general-40",
+        bands=(annotation_sheets.GENERAL_BAND,),
+        pool=None,
+        sort_by=None,
+        shuffle_draw=False,
+        mix=False,
     )
-    counts = {">=0.9994": len(sheet1)}
+    sheet2_spec = annotation_sheets.SheetSpec(
+        stem="sheet2-availability-40",
+        bands=annotation_sheets.NEAR_MISS_BANDS,
+        pool=annotation_sheets.AVAILABILITY_POOL,
+        sort_by=None,
+        shuffle_draw=False,
+        mix=True,
+    )
+    sheet1, sheet1_counts = annotation_sheets.draw_sheet(matched, sheet1_spec, seed)
+    sheet2, sheet2_counts = annotation_sheets.draw_sheet(matched, sheet2_spec, seed)
+    counts = {">=0.9994": sheet1_counts[">=0.9994"]}
+    for band in sheet2_spec.bands:
+        counts[band.label] = sheet2_counts[band.label]
 
-    availability = matched.filter(pl.col("in_availability_statement"))
-    band_frames = []
-    for band, low, high in ANNOTATION_BANDS:
-        in_band = availability.filter((confidence >= low) & (confidence < high))
-        taken = in_band.sample(min(ANNOTATION_BAND_ROWS, len(in_band)), seed=seed)
-        band_frames.append(taken.with_columns(pl.lit(band).alias("band")))
-        counts[band] = len(taken)
-    sheet2 = pl.concat(band_frames).sample(fraction=1.0, shuffle=True, seed=seed)
-
-    for name, frame, prefix in (
-        ("sheet1-general-40", sheet1, "mx-g"),
-        ("sheet2-availability-40", sheet2, "mx-a"),
+    for spec, frame, prefix in (
+        (sheet1_spec, sheet1, "mx-g"),
+        (sheet2_spec, sheet2, "mx-a"),
     ):
         rows = _annotation_rows(frame, prefix)
-        rows.select(ANNOTATION_COLUMNS).write_csv(
-            review_dir / f"eva-annotation-medrxiv-{name}.csv"
-        )
-        rows.select("pair_id", "confidence", "band").write_csv(
-            review_dir / f"eva-annotation-medrxiv-{name}-key.csv"
+        annotation_sheets.write_sheet(
+            rows.select(ANNOTATION_COLUMNS),
+            rows.select(annotation_sheets.KEY_COLUMNS),
+            review_dir,
+            "medrxiv",
+            spec.stem,
         )
     return counts
 
