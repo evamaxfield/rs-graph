@@ -1,6 +1,10 @@
-#!/usr/bin/env python
+"""arXiv: GitHub links in LaTeX source, read from the bulk source tars on S3.
 
-"""GitHub links in arXiv LaTeX source (bulk S3 tars), scored with the ARMM."""
+Steps: sample the monthly tars, find GitHub links in each paper's .tex and .bbl files by
+section, group links into (DOI, repository) pairs, drop pairs RS-Graph already has, enrich
+through OpenAlex and GitHub, score with the ARMM, and write Eva's annotation sheet.
+Outputs and run scripts live in research/rs-graph-arxiv/.
+"""
 
 from __future__ import annotations
 
@@ -20,8 +24,7 @@ import polars as pl
 
 from ... import types
 from ...utils import code_host_parsing
-from . import annotation_sheet as annotation_sheets
-from . import utils as nsu
+from . import annotation_sheet, utils
 
 ###############################################################################
 
@@ -29,27 +32,17 @@ SOURCE_NAME = "arxiv-github"
 DEFAULT_SAMPLE_SIZE = 1000
 DEFAULT_SEED = 20261222
 DEFAULT_N_TARS = 200
-DEFAULT_RS_GRAPH_FULL_DIR = nsu.DEFAULT_RS_GRAPH_FULL_DIR
-ARMM_THRESHOLD = nsu.ARMM_THRESHOLD
-ARMM_BATCH_SIZE = nsu.ARMM_BATCH_SIZE
 ARXIV_BUCKET = "arxiv"
 ARXIV_REGION = "us-east-1"
-MANIFEST_KEY = "src/arXiv_src_manifest.xml"
 CONTEXT_CHARS = 200
 MAX_BRACE_SPAN = 20000
 MAX_MEMBER_BYTES = 200_000_000
 TEXT_SUFFIXES = (".tex", ".ltx", ".latex", ".bbl")
 AVAILABILITY_SECTIONS = ("code_availability", "data_availability")
 
-PairKey = nsu.PairKey
+PairKey = utils.PairKey
 Span = tuple[int, int]
 
-GITHUB_URL_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9@])(?:https?://)?(?:www\.)?"
-    r"(?:[a-z0-9-]+\.github\.(?:io|com)|github\.com)/[^\s<>\"'{}\\|^`]*",
-    re.IGNORECASE,
-)
-TRAILING_PUNCTUATION = ".,;:)]}'\"~"
 COMMENT_PATTERN = re.compile(r"(?<!\\)%.*")
 LATEX_ESCAPES = [
     (re.compile(r"\\(?:_|textunderscore(?:\{\})?\s?)"), "_"),
@@ -105,9 +98,6 @@ ARXIV_API_DELAY_SECONDS = 3
 ARXIV_API_RETRIES = 4
 ARXIV_API_BACKOFF_SECONDS = 30
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
-ANNOTATION_SIZE = annotation_sheets.SHEET_SIZE
-ANNOTATION_COLUMNS = annotation_sheets.SHEET_COLUMNS
-BODY_SECTIONS = (*annotation_sheets.JATS_BODY_SECTIONS, "conclusion")
 CODE_WORD_PATTERN = re.compile(r"\b(code|software|implementation|reproducib)", re.IGNORECASE)
 SEC_TITLE_SECTIONS = [
     (re.compile(r"acknowledg", re.IGNORECASE), "acknowledgements"),
@@ -280,8 +270,8 @@ def extract_github_links(name: str, raw: str) -> list[dict[str, str]]:
     appendix_start = appendix_match.start() if appendix_match else None
 
     hits: dict[tuple[str, str], dict[str, str]] = {}
-    for match in GITHUB_URL_PATTERN.finditer(text):
-        url = match.group(0).rstrip(TRAILING_PUNCTUATION)
+    for match in utils.GITHUB_URL_PATTERN.finditer(text):
+        url = match.group(0).rstrip(utils.TRAILING_PUNCTUATION)
         if is_bbl:
             section, title = "reference_list", ""
         else:
@@ -299,11 +289,6 @@ def extract_github_links(name: str, raw: str) -> list[dict[str, str]]:
             "context": " ".join(text[start : start + CONTEXT_CHARS].split()),
         }
     return list(hits.values())
-
-
-def parse_links(hits: list[dict[str, str]]) -> list[dict[str, str | None]]:
-    """Run each URL through the code host parser and record how it went."""
-    return nsu.parse_links(hits)
 
 
 ###############################################################################
@@ -340,12 +325,13 @@ def _text_files(payload: bytes) -> tuple[str, list[tuple[str, str]]]:
 def scan_paper(
     member_name: str, payload: bytes, tar_name: str, yymm: str
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Return one paper's summary row and its GitHub link hits."""
     arxiv_id = _arxiv_id_from_member(member_name)
     kind, files = ("pdf", []) if member_name.endswith(".pdf") else _text_files(payload)
     hits: list[dict[str, Any]] = []
     for name, raw in files:
         hits.extend(extract_github_links(name, raw))
-    parsed = [{"arxiv_id": arxiv_id, **hit} for hit in parse_links(hits)]
+    parsed = [{"arxiv_id": arxiv_id, **hit} for hit in utils.parse_links(hits)]
     paper = {
         "arxiv_id": arxiv_id,
         "tar": tar_name,
@@ -478,6 +464,7 @@ def scan(
 
 
 def arxiv_doi(arxiv_id: str) -> str:
+    """Return the DOI arXiv assigns to a paper, lowercased."""
     return f"10.48550/arxiv.{arxiv_id}".lower()
 
 
@@ -486,7 +473,6 @@ def sample_papers(
     hits_df: pl.DataFrame,
     sample_size: int = DEFAULT_SAMPLE_SIZE,
     seed: int = DEFAULT_SEED,
-    rs_graph_full_dir: str | None = None,
 ) -> tuple[pl.DataFrame, dict[str, int]]:
     """Sample papers with a parsed repo and return one row per new (doi, repo) pair."""
     ok_hits = hits_df.filter(pl.col("parse_status") == "ok")
@@ -519,15 +505,12 @@ def sample_papers(
     pairs = flag_pwc(pairs)
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
 
-    full_dir = rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR
-    kept_primary = nsu.drop_existing_rs_graph_pairs(pairs, full_dir)
-    kept = drop_alternate_doi_pairs(kept_primary, full_dir)
+    kept = utils.drop_pairs_already_in_rs_graph(pairs)
     stats = {
         "eligible_papers": len(eligible),
         "sampled_papers": len(sampled),
         "candidate_pairs": len(pairs),
-        "dropped_existing_primary_doi": len(pairs) - len(kept_primary),
-        "dropped_existing_alternate_doi": len(kept_primary) - len(kept),
+        "dropped_existing": len(pairs) - len(kept),
     }
     return kept, stats
 
@@ -548,34 +531,6 @@ def flag_availability(pairs: pl.DataFrame) -> pl.DataFrame:
             | pl.col("contexts").map_elements(_availability_sentence, return_dtype=pl.Boolean)
         ).alias("in_availability_statement")
     )
-
-
-def drop_alternate_doi_pairs(df: pl.DataFrame, rs_graph_full_dir: str) -> pl.DataFrame:
-    """Drop pairs RS-Graph holds under the published DOI, with the arXiv DOI as an alternate."""
-    full_dir = Path(rs_graph_full_dir)
-    alternates = pl.read_parquet(
-        full_dir / "document_alternate_doi.parquet", columns=["document_id", "doi"]
-    ).with_columns(pl.col("doi").str.to_lowercase())
-    repositories = pl.read_parquet(
-        full_dir / "repository.parquet", columns=["id", "owner", "name"]
-    ).select(
-        pl.col("id").alias("repository_id"),
-        (pl.col("owner") + "/" + pl.col("name")).str.to_lowercase().alias("repo_identifier"),
-    )
-    links = pl.read_parquet(
-        full_dir / "document_repository_link.parquet", columns=["document_id", "repository_id"]
-    )
-    existing = (
-        links.join(alternates, on="document_id")
-        .join(repositories, on="repository_id")
-        .select("doi", "repo_identifier")
-        .unique()
-    )
-    kept = df.join(existing, on=["doi", "repo_identifier"], how="anti").with_columns(
-        pl.col("doi").is_in(alternates["doi"].implode()).alias("paper_in_rs_graph_alternate")
-    )
-    print(f"Dropped as in RS-Graph under an alternate DOI: {len(df) - len(kept)}")
-    return kept
 
 
 def flag_pwc(pairs: pl.DataFrame) -> pl.DataFrame:
@@ -627,13 +582,14 @@ def enrich(
     """Fetch OpenAlex and GitHub data; return the table, ARMM inputs and errors."""
     cache_path = Path(cache_dir)
     rows = pairs.to_dicts()
-    articles = nsu.fetch_articles(
-        sorted({row["doi"] for row in rows}), open_alex_tokens_file, cache_path
+    articles = utils.fetch_articles(
+        sorted({row["doi"] for row in rows}), open_alex_tokens_file, cache_path, SOURCE_NAME
     )
-    repos = nsu.fetch_repos(
+    repos = utils.fetch_repos(
         sorted({(row["repo_owner"], row["repo_name"]) for row in rows}),
         github_tokens_file,
         cache_path,
+        SOURCE_NAME,
     )
     errors: dict[PairKey, types.ErrorResult] = {}
     armm_inputs: dict[PairKey, Any] = {}
@@ -648,7 +604,7 @@ def enrich(
         elif isinstance(repo_result, types.ErrorResult):
             errors[key] = repo_result
         else:
-            built = nsu.build_model_inputs(
+            built = utils.build_model_inputs(
                 key, article_result, repo_result, SOURCE_NAME, arxiv_id=row["arxiv_id"]
             )
             if isinstance(built, types.ErrorResult):
@@ -669,8 +625,8 @@ def score_armm(armm_inputs: dict[PairKey, Any]) -> dict[PairKey, dict[str, Any]]
     from ...enrichment import entity_matching
 
     model = entity_matching._get_article_repo_model()
-    results = nsu.armm_results_for_keys(
-        list(armm_inputs), nsu.match_armm_batches(armm_inputs, model)
+    results = utils.armm_results_for_keys(
+        list(armm_inputs), utils.match_armm_batches(armm_inputs, model)
     )
     return {
         key: {f"armm_{name}": value for name, value in result.items()}
@@ -679,6 +635,7 @@ def score_armm(armm_inputs: dict[PairKey, Any]) -> dict[PairKey, dict[str, Any]]
 
 
 def add_scores(enriched: pl.DataFrame, scores: dict[PairKey, dict[str, Any]]) -> pl.DataFrame:
+    """Add the ARMM label, confidence, model and pass flag to each enriched pair."""
     rows = []
     for row in enriched.to_dicts():
         score = scores.get((row["doi"], row["repo_identifier"]), {})
@@ -690,7 +647,7 @@ def add_scores(enriched: pl.DataFrame, scores: dict[PairKey, dict[str, Any]]) ->
                 "armm_confidence": confidence,
                 "armm_model_name": score.get("armm_model_name"),
                 "armm_model_version": score.get("armm_model_version"),
-                "pass_09994": confidence is not None and confidence >= ARMM_THRESHOLD,
+                "pass_09994": confidence is not None and confidence >= utils.ARMM_THRESHOLD,
             }
         )
     return pl.DataFrame(rows, infer_schema_length=None)
@@ -762,34 +719,48 @@ def add_published_dois(scored: pl.DataFrame, published: pl.DataFrame) -> pl.Data
     )
 
 
-def drop_published_doi_pairs(
-    df: pl.DataFrame,
-    rs_graph_full_dir: str | None = None,
+def load_scored_pairs_with_journal_dois(
+    scored_pairs_path: str, published_dois_path: str | None
 ) -> pl.DataFrame:
-    """Drop pairs RS-Graph already holds under the journal DOI as primary or alternate."""
-    full_dir = Path(rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR)
-    existing = nsu.load_existing_pairs(full_dir, include_alternate_dois=True).rename(
-        {"doi": "published_doi"}
-    )
-    kept = df.join(existing, on=["published_doi", "repo_identifier"], how="anti")
-    print(f"Dropped as in RS-Graph under the journal DOI: {len(df) - len(kept)}")
-    return kept
-
-
-def _scored_with_dois(
-    scored_pairs_path: str,
-    published_dois_path: str | None,
-    rs_graph_full_dir: str | None,
-) -> pl.DataFrame:
+    """Read scored pairs, make the journal DOI primary, and drop pairs RS-Graph already has."""
     scored = pl.read_parquet(scored_pairs_path)
     published = fetch_published_dois(scored["arxiv_id"].unique().to_list(), published_dois_path)
-    return drop_published_doi_pairs(add_published_dois(scored, published), rs_graph_full_dir)
+    return utils.drop_pairs_already_in_rs_graph(
+        add_published_dois(scored, published), ("doi", "published_doi")
+    )
+
+
+###############################################################################
+# Step 6: the annotation sheet
+
+
+def make_annotation_sheet(
+    scored_pairs_path: str = "../rs-graph-arxiv/outputs/arxiv-github-pairs-scored-new.parquet",
+    hits_path: str = "../rs-graph-arxiv/outputs/arxiv-github-hits.parquet",
+    review_dir: str = "../rs-graph-arxiv/review",
+    published_dois_path: str | None = "../rs-graph-arxiv/outputs/arxiv-published-dois.parquet",
+) -> pl.DataFrame:
+    """Write Eva's link-location sheet for matched pairs; return taken and pool counts."""
+    pairs = flag_availability(
+        load_scored_pairs_with_journal_dois(scored_pairs_path, published_dois_path)
+    ).with_columns(
+        pl.col("arxiv_id").alias("article_id"),
+        ("https://arxiv.org/abs/" + pl.col("arxiv_id")).alias("article_url"),
+    )
+    pairs = pairs.filter(pl.col("armm_label") == "match")
+    hits = pl.read_parquet(hits_path).rename({"arxiv_id": "article_id"})
+    return annotation_sheet.write_annotation_sheet(
+        pairs, hits, "arxiv", Path(review_dir), AVAILABILITY_SECTIONS
+    )
+
+
+###############################################################################
+# Step 7: the dataset
 
 
 def get_dataset(
     scored_pairs_path: str = "outputs/arxiv-github-pairs-scored-new.parquet",
     published_dois_path: str | None = "outputs/arxiv-published-dois.parquet",
-    rs_graph_full_dir: str | None = None,
     **kwargs: Any,
 ) -> types.SuccessAndErroredResultsLists[types.BasicRepositoryDocumentPair]:
     """Return every scored pair the ARMM matches at confidence >= 0.9994.
@@ -797,7 +768,7 @@ def get_dataset(
     The journal DOI is the paper DOI when arXiv records one; the arXiv DOI is kept as the
     alternate in paper_extra_data.
     """
-    scored = _scored_with_dois(scored_pairs_path, published_dois_path, rs_graph_full_dir)
+    scored = load_scored_pairs_with_journal_dois(scored_pairs_path, published_dois_path)
     pairs = [
         types.BasicRepositoryDocumentPair(
             source=SOURCE_NAME,
@@ -812,119 +783,9 @@ def get_dataset(
             },
         )
         for row in scored.filter(
-            (pl.col("armm_label") == "match") & (pl.col("armm_confidence") >= ARMM_THRESHOLD)
+            (pl.col("armm_label") == "match")
+            & (pl.col("armm_confidence") >= utils.ARMM_THRESHOLD)
         ).to_dicts()
     ]
-    print(f"Total matched at >= {ARMM_THRESHOLD}: {len(pairs)}")
+    print(f"Total matched at >= {utils.ARMM_THRESHOLD}: {len(pairs)}")
     return types.SuccessAndErroredResultsLists(successful_results=pairs, errored_results=[])
-
-
-def _sheet_rows(df: pl.DataFrame, prefix: str, availability_only: bool) -> pl.DataFrame:
-    rows = []
-    for i, row in enumerate(df.to_dicts(), start=1):
-        contexts = row["contexts"] or [""]
-        if availability_only:
-            contexts = [
-                c for c in contexts if AVAILABILITY_SENTENCE_PATTERN.search(c)
-            ] or contexts
-        sections = list(row["sections"] or [])
-        if row["in_availability_statement"] and "availability" not in sections:
-            sections.append("availability")
-        date = row.get("publication_date")
-        rows.append(
-            {
-                "pair_id": f"{prefix}{i:03d}",
-                "primary_doi": row["primary_doi"],
-                "alternate_doi": row["alternate_doi"] or "",
-                "doi_url": f"https://doi.org/{row['primary_doi']}",
-                "article_url": f"https://arxiv.org/abs/{row['arxiv_id']}",
-                "title": row.get("openalex_title") or "",
-                "year": str(date.year) if date else "",
-                "repo_url": row["repo_url"],
-                "original_link_url": row["url"],
-                "link_sections": "; ".join(sections),
-                "link_context": " ".join(contexts[0].split())[:300],
-                "label": "",
-                "notes": "",
-                "confidence": row["armm_confidence"],
-                "band": row["band"],
-            }
-        )
-    return pl.DataFrame(rows)
-
-
-def make_annotation_sheets(
-    scored_pairs_path: str = "outputs/arxiv-github-pairs-scored-new.parquet",
-    out_dir: str = "review",
-    published_dois_path: str | None = "outputs/arxiv-published-dois.parquet",
-    rs_graph_full_dir: str | None = None,
-    seed: int = DEFAULT_SEED,
-    n_rows: int = ANNOTATION_SIZE,
-    hits: pl.DataFrame | None = None,
-) -> dict[str, int]:
-    """Write Eva's three blind annotation sheets and their confidence keys.
-
-    Sheet 1: n_rows random pairs at >= 0.9994, any section, github.com and github.io links.
-    Sheet 2: availability links, half at 0.999-0.9994 and half at 0.99-0.999. A short band is
-    taken whole and not filled from the other band. Labels: own code / used or cited / unclear.
-    Sheet 3: the same two bands for links in the paper body, outside availability statements;
-    `hits` (the per-link table) supplies the body links' URLs and contexts.
-    """
-    scored = flag_availability(
-        _scored_with_dois(scored_pairs_path, published_dois_path, rs_graph_full_dir)
-    ).filter(pl.col("armm_label") == "match")
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-
-    sort_by = ("doi", "repo_identifier")
-    sheet1_spec = annotation_sheets.SheetSpec(
-        stem="sheet1-general-40",
-        bands=(annotation_sheets.Band(">=0.9994", ARMM_THRESHOLD, None, n_rows),),
-        pool=None,
-        sort_by=sort_by,
-        shuffle_draw=True,
-        mix=False,
-    )
-    per_band = n_rows // len(annotation_sheets.NEAR_MISS_BANDS)
-    sheet2_spec = annotation_sheets.SheetSpec(
-        stem="sheet2-availability-40",
-        bands=tuple(
-            annotation_sheets.Band(b.label, b.low, b.high, per_band)
-            for b in annotation_sheets.NEAR_MISS_BANDS
-        ),
-        pool=annotation_sheets.AVAILABILITY_POOL,
-        sort_by=sort_by,
-        shuffle_draw=True,
-        mix=True,
-    )
-    sheet3_spec = annotation_sheets.SheetSpec(
-        stem="sheet3-body-40",
-        bands=sheet2_spec.bands,
-        pool=annotation_sheets.body_link_pool(BODY_SECTIONS),
-        sort_by=sort_by,
-        shuffle_draw=True,
-        mix=True,
-    )
-    sheet1, _ = annotation_sheets.draw_sheet(scored, sheet1_spec, seed)
-    sheet2, sheet2_counts = annotation_sheets.draw_sheet(scored, sheet2_spec, seed)
-    sheet3, sheet3_counts = annotation_sheets.draw_sheet(scored, sheet3_spec, seed)
-    sheet3 = annotation_sheets.attach_body_hits(sheet3, hits, ("arxiv_id",), BODY_SECTIONS)
-    sheet1 = _sheet_rows(sheet1, "arxiv-g", False)
-    sheet2 = _sheet_rows(sheet2, "arxiv-a", True)
-    sheet3 = _sheet_rows(sheet3, "arxiv-b", False)
-    counts = {"sheet1_>=0.9994": len(sheet1)}
-    for number, drawn_counts in ((2, sheet2_counts), (3, sheet3_counts)):
-        for band in sheet2_spec.bands:
-            counts[f"sheet{number}_{band.label}"] = drawn_counts[band.label]
-            counts[f"sheet{number}_{band.label}_pool"] = drawn_counts[f"{band.label}_pool"]
-
-    for sheet, spec in [(sheet1, sheet1_spec), (sheet2, sheet2_spec), (sheet3, sheet3_spec)]:
-        annotation_sheets.write_sheet(
-            sheet.select(ANNOTATION_COLUMNS),
-            sheet.select(annotation_sheets.KEY_COLUMNS),
-            out,
-            "arxiv",
-            spec.stem,
-        )
-    print(counts)
-    return counts

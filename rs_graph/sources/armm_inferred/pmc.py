@@ -1,6 +1,10 @@
-#!/usr/bin/env python
+"""PubMed Central: GitHub links in open-access article XML from the public S3 bucket.
 
-"""GitHub links in PubMed Central article XML, scored with the ARMM to find article code."""
+Steps: list the inventory, scan a random sample of articles for GitHub links by section, group
+links into (DOI, repository) pairs, drop pairs RS-Graph already has, enrich through OpenAlex and
+GitHub, score with the ARMM, and write Eva's annotation sheet.
+Outputs and run scripts live in research/rs-graph-pmc-github/.
+"""
 
 from __future__ import annotations
 
@@ -9,21 +13,19 @@ import json
 import random
 import re
 import time
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import backoff
 import polars as pl
 import requests
-from lxml import etree
-from sci_soft_models import binary_article_repo_em, dev_author_em
 from tqdm import tqdm
 
 from ... import types
-from . import annotation_sheet as annotation_sheets
-from . import utils as nsu
+from . import annotation_sheet, jats, utils
+
+if TYPE_CHECKING:
+    from sci_soft_models import binary_article_repo_em, dev_author_em
 
 ###############################################################################
 
@@ -31,55 +33,12 @@ SOURCE_NAME = "pmc-github"
 DEFAULT_SAMPLE_SIZE = 1000
 DEFAULT_SEED = 20261221
 DEFAULT_SCAN_SIZE = 30000
-DEFAULT_RS_GRAPH_FULL_DIR = nsu.DEFAULT_RS_GRAPH_FULL_DIR
-ARMM_THRESHOLD = nsu.ARMM_THRESHOLD
-S3_BASE_URL = "https://pmc-oa-opendata.s3.amazonaws.com"
 DEFAULT_CACHE_DIR = "cache"
+S3_BASE_URL = "https://pmc-oa-opendata.s3.amazonaws.com"
 FETCH_WORKERS = 16
-FETCH_TIMEOUT_SECONDS = 60
-CONTEXT_CHARS = 200
-AVAILABILITY_SECTIONS = ("availability_statement", "code_availability", "data_availability")
 
-PairKey = nsu.PairKey
-Element = etree._Element
-
-GITHUB_URL_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9@])(?:https?://)?(?:www\.)?"
-    r"(?:[a-z0-9-]+\.github\.(?:io|com)|github\.com)/[^\s<>\"']*",
-    re.IGNORECASE,
-)
-TRAILING_PUNCTUATION = ".,;:)]}'\""
+PairKey = utils.PairKey
 YEAR_PATTERN = re.compile(r"\b(?:19|20)\d{2}\b")
-AVAILABILITY_TITLE_PATTERN = re.compile(
-    r"(data|code|software|resource) availab|availability of (data|code)"
-    r"|accession code|code availability|data and code",
-    re.IGNORECASE,
-)
-CODE_WORD_PATTERN = re.compile(r"\b(code|software)\b", re.IGNORECASE)
-PARAGRAPH_TAGS = frozenset(
-    {"p", "mixed-citation", "element-citation", "citation", "td", "th", "caption", "title"}
-    | {"li", "fn", "meta-value", "attrib", "kwd"}
-)
-TAG_SECTIONS = {
-    "ref-list": "reference_list",
-    "ref": "reference_list",
-    "supplementary-material": "supplementary",
-    "fn": "footnote",
-    "fn-group": "footnote",
-    "table-wrap-foot": "footnote",
-    "abstract": "abstract",
-    "trans-abstract": "abstract",
-    "ack": "acknowledgements",
-    "table-wrap": "table",
-    "fig": "figure_caption",
-    "app": "appendix",
-}
-SEC_TITLE_SECTIONS = [
-    (re.compile(r"method|material|implementation", re.IGNORECASE), "methods"),
-    (re.compile(r"result|discussion", re.IGNORECASE), "results_discussion"),
-    (re.compile(r"introduction|background", re.IGNORECASE), "introduction"),
-]
-OUTER_SECTIONS = {"body": "body_other", "back": "back_other", "front": "front_other"}
 
 ARTICLES_SCHEMA: dict[str, Any] = {
     "pmcid": pl.String,
@@ -94,21 +53,10 @@ ARTICLES_SCHEMA: dict[str, Any] = {
     "n_parsed_repos": pl.Int64,
     "fetch_ok": pl.Boolean,
 }
-HITS_SCHEMA: dict[str, Any] = {
-    "pmcid": pl.String,
-    "doi": pl.String,
-    "url": pl.String,
-    "section": pl.String,
-    "element_tag": pl.String,
-    "context": pl.String,
-    "parse_status": pl.String,
-    "repo_owner": pl.String,
-    "repo_name": pl.String,
-    "repo_identifier": pl.String,
-}
+HITS_SCHEMA: dict[str, Any] = {"pmcid": pl.String, **jats.HITS_SCHEMA}
 
 ###############################################################################
-# Step 1-2: inventory and scan frame
+# Step 1: inventory and which articles to scan
 
 
 def load_inventory(inventory_versions_file: str) -> list[str]:
@@ -129,20 +77,7 @@ def scan_frame(versions: list[str], scan_size: int, seed: int) -> list[str]:
 
 
 ###############################################################################
-# Step 3: cached fetch from the public bucket
-
-
-def _session() -> requests.Session:
-    return nsu.thread_session()
-
-
-@backoff.on_exception(backoff.expo, requests.RequestException, max_tries=3)
-def _get(url: str) -> bytes | None:
-    response = _session().get(url, timeout=FETCH_TIMEOUT_SECONDS)
-    if response.status_code == 404:
-        return None
-    response.raise_for_status()
-    return response.content
+# Step 2: cached fetch from the public bucket
 
 
 def fetch_xml(version: str, cache_dir: Path) -> bytes | None:
@@ -153,19 +88,21 @@ def fetch_xml(version: str, cache_dir: Path) -> bytes | None:
     json_path = xml_dir / f"{version}.json"
 
     if not json_path.exists():
-        record = _get(f"{S3_BASE_URL}/{version}/{version}.json")
+        record = utils.get(f"{S3_BASE_URL}/{version}/{version}.json")
         if record is not None:
-            json_path.write_bytes(record)
+            json_path.write_bytes(record.content)
 
     if xml_path.exists():
         return gzip.decompress(xml_path.read_bytes())
-    xml = _get(f"{S3_BASE_URL}/{version}/{version}.xml")
-    if xml is not None:
-        nsu.write_atomic(xml_path, gzip.compress(xml))
-    return xml
+    response = utils.get(f"{S3_BASE_URL}/{version}/{version}.xml")
+    if response is None:
+        return None
+    utils.write_atomic(xml_path, gzip.compress(response.content))
+    return response.content
 
 
-def _read_json(version: str, cache_dir: Path) -> dict[str, Any]:
+def _read_json_record(version: str, cache_dir: Path) -> dict[str, Any]:
+    """Return the article's cached JSON record, or {} if it is missing or malformed."""
     path = cache_dir / "xml" / f"{version}.json"
     if not path.exists():
         return {}
@@ -177,167 +114,21 @@ def _read_json(version: str, cache_dir: Path) -> dict[str, Any]:
 
 
 ###############################################################################
-# Step 4: GitHub links and sections
+# Step 3: find GitHub links in each article
 
 
-def _local(el: Element) -> str:
-    tag = el.tag
-    return tag.rpartition("}")[2] if isinstance(tag, str) else ""
-
-
-def _child_text(el: Element, child_tag: str) -> str:
-    return " ".join(
-        " ".join("".join(c.itertext()).split()) for c in el if _local(c) == child_tag
-    )
-
-
-def _availability_rule(el: Element, tag: str) -> str | None:
-    if tag == "custom-meta":
-        label = _child_text(el, "meta-name")
-        is_availability = "availability" in label.lower()
-    elif tag in ("sec", "notes"):
-        kind = el.get("sec-type") or el.get("notes-type") or ""
-        label = f"{kind} {_child_text(el, 'title')}"
-        is_availability = "availab" in kind.lower() or bool(
-            AVAILABILITY_TITLE_PATTERN.search(label)
-        )
-    else:
-        return None
-    if not is_availability:
-        return None
-    return "code_availability" if CODE_WORD_PATTERN.search(label) else "data_availability"
-
-
-def _tag_rule(el: Element, tag: str) -> str | None:
-    return TAG_SECTIONS.get(tag)
-
-
-def _sec_rule(el: Element, tag: str) -> str | None:
-    if tag != "sec":
-        return None
-    label = f"{el.get('sec-type') or ''} {_child_text(el, 'title')}"
-    for pattern, section in SEC_TITLE_SECTIONS:
-        if pattern.search(label):
-            return section
-    return None
-
-
-SECTION_RULES: list[Callable[[Element, str], str | None]] = [
-    _availability_rule,
-    _tag_rule,
-    _sec_rule,
-]
-
-
-def _classify_section(chain: list[Element]) -> str:
-    """Classify a link by its ancestors, innermost meaningful ancestor first."""
-    for el in chain:
-        tag = _local(el)
-        for rule in SECTION_RULES:
-            if section := rule(el, tag):
-                return section
-    tags = {_local(el) for el in chain}
-    for tag, section in OUTER_SECTIONS.items():
-        if tag in tags:
-            return section
-    return "other"
-
-
-def _context(chain: list[Element], url: str) -> str:
-    holder = next((el for el in chain if _local(el) in PARAGRAPH_TAGS), chain[0])
-    text = " ".join("".join(holder.itertext()).split())
-    core = re.sub(r"^https?://", "", url.lower())
-    index = text.lower().find(core)
-    start = max(0, index - CONTEXT_CHARS // 2) if index >= 0 else 0
-    return text[start : start + CONTEXT_CHARS]
-
-
-def _urls_in(text: str | None) -> list[str]:
-    if not text or "github" not in text.lower():
-        return []
-    urls = (m.group(0).rstrip(TRAILING_PUNCTUATION) for m in GITHUB_URL_PATTERN.finditer(text))
-    return [url for url in urls if url]
-
-
-def _extract_from_root(root: Element) -> list[dict[str, str]]:
-    hits: dict[tuple[str, str], dict[str, str]] = {}
-    for el in root.iter():
-        if not isinstance(el.tag, str):
-            continue
-        sources: list[tuple[str | None, Element | None]] = [(el.text, el)]
-        sources.extend((value, el) for key, value in el.attrib.items() if _is_href(key))
-        sources.append((el.tail, el.getparent()))
-        for text, start in sources:
-            urls = _urls_in(text)
-            if not urls or start is None:
-                continue
-            chain = [start, *start.iterancestors()]
-            section = _classify_section(chain)
-            for url in urls:
-                if (url, section) not in hits:
-                    hits[(url, section)] = {
-                        "url": url,
-                        "section": section,
-                        "element_tag": _local(el),
-                        "context": _context(chain, url),
-                    }
-    return list(hits.values())
-
-
-def _is_href(key: str) -> bool:
-    return key.lower().endswith("href")
-
-
-def _parse_xml(xml_bytes: bytes) -> Element | None:
-    parser = etree.XMLParser(recover=True, resolve_entities=False, huge_tree=True)
-    try:
-        return etree.fromstring(xml_bytes, parser)
-    except etree.XMLSyntaxError:
-        return None
-
-
-def extract_github_links(xml_bytes: bytes) -> list[dict[str, str]]:
-    """Find GitHub URLs in every element's text, tail and href attributes."""
-    root = _parse_xml(xml_bytes)
-    return _extract_from_root(root) if root is not None else []
-
-
-###############################################################################
-# Step 5: parse links
-
-
-def parse_links(hits: list[dict[str, str]]) -> list[dict[str, str | None]]:
-    """Run each URL through the code host parser and record how it went."""
-    return nsu.parse_links(hits)
-
-
-###############################################################################
-# Step 6: scan
-
-
-def _xml_doi_and_year(root: Element) -> tuple[str | None, int | None]:
-    doi: str | None = None
-    year: int | None = None
-    for el in root.iter():
-        tag = _local(el)
-        if doi is None and tag == "article-id" and el.get("pub-id-type") == "doi" and el.text:
-            doi = el.text
-        elif year is None and tag == "pub-date":
-            value = _child_text(el, "year")
-            year = int(value) if value.isdigit() else None
-    return doi, year
-
-
-_clean_doi = nsu.clean_doi
-
-
-def _scan_one(version: str, cache_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _scan_article(version: str, cache_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Return one article's summary row and its GitHub link hits."""
     pmcid = version.rpartition(".")[0]
-    xml, info = _read_json_after_fetch(version, cache_dir)
+    try:
+        xml = fetch_xml(version, cache_dir)
+    except requests.RequestException:
+        xml = None
+    info = _read_json_record(version, cache_dir)
     article: dict[str, Any] = {
         "pmcid": pmcid,
         "version": version,
-        "doi": _clean_doi(info.get("doi")),
+        "doi": utils.clean_doi(info.get("doi")),
         "pub_year": None,
         "json_is_pmc_openaccess": info.get("is_pmc_openaccess"),
         "json_is_manuscript": info.get("is_manuscript"),
@@ -353,31 +144,22 @@ def _scan_one(version: str, cache_dir: Path) -> tuple[dict[str, Any], list[dict[
     if xml is None:
         return article, []
 
-    root = _parse_xml(xml) if b"github" in xml.lower() or not article["doi"] else None
+    # Parse only articles that mention GitHub, or that still need a DOI from their XML
+    root = jats.parse_xml(xml) if b"github" in xml.lower() or not article["doi"] else None
     hits: list[dict[str, Any]] = []
     if root is not None:
-        xml_doi, xml_year = _xml_doi_and_year(root)
-        article["doi"] = article["doi"] or _clean_doi(xml_doi)
+        xml_doi, xml_year = jats.doi_and_year(root)
+        article["doi"] = article["doi"] or utils.clean_doi(xml_doi)
         article["pub_year"] = article["pub_year"] or xml_year
         hits = [
             {"pmcid": pmcid, "doi": article["doi"], **parsed}
-            for parsed in parse_links(_extract_from_root(root))
+            for parsed in utils.parse_links(jats.extract_github_links(root))
         ]
     article["n_github_hits"] = len(hits)
     article["n_parsed_repos"] = len(
         {h["repo_identifier"] for h in hits if h["parse_status"] == "ok"}
     )
     return article, hits
-
-
-def _read_json_after_fetch(
-    version: str, cache_dir: Path
-) -> tuple[bytes | None, dict[str, Any]]:
-    try:
-        xml = fetch_xml(version, cache_dir)
-    except requests.RequestException:
-        xml = None
-    return xml, _read_json(version, cache_dir)
 
 
 def scan(
@@ -393,7 +175,7 @@ def scan(
     with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as executor:
         results = list(
             tqdm(
-                executor.map(lambda v: _scan_one(v, cache_dir), versions),
+                executor.map(lambda v: _scan_article(v, cache_dir), versions),
                 total=len(versions),
                 desc="Scanning PMC articles",
             )
@@ -409,7 +191,7 @@ def scan(
 
 
 ###############################################################################
-# Step 7: sample and build pairs
+# Step 4: sample articles, group links into (DOI, repository) pairs, drop known pairs
 
 
 def sample_articles(
@@ -417,7 +199,6 @@ def sample_articles(
     hits_df: pl.DataFrame,
     sample_size: int = DEFAULT_SAMPLE_SIZE,
     seed: int = DEFAULT_SEED,
-    rs_graph_full_dir: str | None = None,
 ) -> tuple[pl.DataFrame, dict[str, int]]:
     """Sample articles with a parsed repo and return one row per new (doi, repo) pair."""
     ok_hits = hits_df.filter(pl.col("parse_status") == "ok")
@@ -444,19 +225,15 @@ def sample_articles(
             pl.len().alias("n_mentions"),
             pl.col("context").alias("contexts"),
             pl.col("section")
-            .is_in(list(AVAILABILITY_SECTIONS))
+            .is_in(list(jats.AVAILABILITY_SECTIONS))
             .any()
             .alias("in_availability_statement"),
         )
-        .with_columns(
-            ("https://github.com/" + pl.col("repo_identifier")).alias("repo_url"),
-        )
+        .with_columns(("https://github.com/" + pl.col("repo_identifier")).alias("repo_url"))
     )
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
 
-    kept = nsu.drop_existing_rs_graph_pairs(
-        pairs, rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR
-    )
+    kept = utils.drop_pairs_already_in_rs_graph(pairs)
     stats = {
         "eligible_articles": len(eligible),
         "sampled_articles": len(sampled),
@@ -468,7 +245,7 @@ def sample_articles(
 
 
 ###############################################################################
-# Step 8: enrich, score, assemble
+# Step 5: enrich through OpenAlex and GitHub, score with the ARMM
 
 
 def run_sample(
@@ -479,7 +256,6 @@ def run_sample(
     use_coiled: bool = False,
     github_tokens_file: str = ".github-tokens.yml",
     open_alex_tokens_file: str = ".open-alex-tokens.yml",
-    rs_graph_full_dir: str | None = None,
     cache_dir: str | None = None,
     coiled_region: str = "us-west-2",
     stats: dict[str, int] | None = None,
@@ -487,20 +263,22 @@ def run_sample(
     """Run scan, sample, dedup, enrich and score; return pairs, articles, hits and errors."""
     cache_path = Path(cache_dir) if cache_dir else Path("cache")
     articles_df, hits_df = scan(inventory_versions_file, cache_path, scan_size, seed)
-    pairs, sample_stats = sample_articles(
-        articles_df, hits_df, sample_size, seed, rs_graph_full_dir
-    )
+    pairs, sample_stats = sample_articles(articles_df, hits_df, sample_size, seed)
     if stats is not None:
         stats.update(sample_stats)
     pair_rows = pairs.to_dicts()
 
-    articles = nsu.fetch_articles(
-        sorted({row["doi"] for row in pair_rows}), open_alex_tokens_file, cache_path
+    articles = utils.fetch_articles(
+        sorted({row["doi"] for row in pair_rows}),
+        open_alex_tokens_file,
+        cache_path,
+        SOURCE_NAME,
     )
-    repos = nsu.fetch_repos(
+    repos = utils.fetch_repos(
         sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
         github_tokens_file,
         cache_path,
+        SOURCE_NAME,
     )
 
     errors: dict[PairKey, types.ErrorResult] = {}
@@ -516,7 +294,7 @@ def run_sample(
         elif isinstance(repo_result, types.ErrorResult):
             errors[key] = repo_result
         else:
-            built = nsu.build_model_inputs(
+            built = utils.build_model_inputs(
                 key, article_result, repo_result, SOURCE_NAME, with_adamm=True
             )
             if isinstance(built, types.ErrorResult):
@@ -530,7 +308,7 @@ def run_sample(
 
     scores: dict[str, dict[PairKey, dict[str, Any]]] = {"armm": {}, "adamm": {}}
     if armm_inputs:
-        scores = nsu.score_pairs(armm_inputs, adamm_inputs, use_coiled, coiled_region)
+        scores = utils.score_pairs(armm_inputs, adamm_inputs, use_coiled, coiled_region)
 
     rows: list[dict[str, Any]] = []
     for row in pair_rows:
@@ -553,11 +331,11 @@ def run_sample(
                 "armm_model_version": armm["model_version"] if armm else None,
                 "adamm_max_confidence": adamm_max,
                 "adamm_any_match_097": (
-                    adamm_max is not None and adamm_max >= nsu.ADAMM_MATCH_THRESHOLD
+                    adamm_max is not None and adamm_max >= utils.ADAMM_MATCH_THRESHOLD
                     if adamm
                     else None
                 ),
-                "pass_09994": confidence is not None and confidence >= ARMM_THRESHOLD,
+                "pass_09994": confidence is not None and confidence >= utils.ARMM_THRESHOLD,
             }
         )
         rows.append(out)
@@ -567,6 +345,7 @@ def run_sample(
 
 
 ###############################################################################
+# Step 6: the dataset
 
 
 def get_dataset(
@@ -577,7 +356,6 @@ def get_dataset(
     use_coiled: bool = False,
     github_tokens_file: str = ".github-tokens.yml",
     open_alex_tokens_file: str = ".open-alex-tokens.yml",
-    rs_graph_full_dir: str | None = None,
     cache_dir: str | None = None,
     **kwargs: Any,
 ) -> types.SuccessAndErroredResultsLists[types.BasicRepositoryDocumentPair]:
@@ -590,12 +368,11 @@ def get_dataset(
         use_coiled=use_coiled,
         github_tokens_file=github_tokens_file,
         open_alex_tokens_file=open_alex_tokens_file,
-        rs_graph_full_dir=rs_graph_full_dir,
         cache_dir=cache_dir,
     )
 
     matched = scored.filter(
-        (pl.col("armm_label") == "match") & (pl.col("armm_confidence") >= ARMM_THRESHOLD)
+        (pl.col("armm_label") == "match") & (pl.col("armm_confidence") >= utils.ARMM_THRESHOLD)
     )
     matched = add_primary_and_alternate_dois(matched, Path(cache_dir) if cache_dir else None)
     pairs = [
@@ -613,7 +390,7 @@ def get_dataset(
         )
         for row in matched.to_dicts()
     ]
-    print(f"Total matched at >= {ARMM_THRESHOLD}: {len(pairs)}")
+    print(f"Total matched at >= {utils.ARMM_THRESHOLD}: {len(pairs)}")
     print(f"Total errored: {len(errors)}")
 
     return types.SuccessAndErroredResultsLists(
@@ -630,15 +407,15 @@ IDCONV_URL = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
 IDCONV_BATCH_SIZE = 100
 
 
-def _published_article_refs(root: Element) -> list[tuple[str, str]]:
+def _published_article_refs(root: jats.Element) -> list[tuple[str, str]]:
     """Return (id type, id) for each published-article link in a PMC preprint record."""
     refs: list[tuple[str, str]] = []
     for el in root.iter():
-        if _local(el) != "related-article":
+        if jats.local(el) != "related-article":
             continue
         if el.get("related-article-type") != "published-article":
             continue
-        href = next((v for k, v in el.attrib.items() if _is_href(k)), None)
+        href = next((v for k, v in el.attrib.items() if jats.is_href(k)), None)
         if href:
             refs.append(((el.get("ext-link-type") or "").lower(), href.strip()))
     return refs
@@ -654,15 +431,13 @@ def _idconv(pmcids: list[str]) -> dict[str, str | None]:
     found: dict[str, str | None] = dict.fromkeys(pmcids)
     for start in range(0, len(pmcids), IDCONV_BATCH_SIZE):
         batch = pmcids[start : start + IDCONV_BATCH_SIZE]
-        response = _session().get(
-            IDCONV_URL,
-            params={"ids": ",".join(batch), "idtype": "pmcid", "format": "json"},
-            timeout=FETCH_TIMEOUT_SECONDS,
+        response = utils.get(
+            IDCONV_URL, params={"ids": ",".join(batch), "idtype": "pmcid", "format": "json"}
         )
-        response.raise_for_status()
+        assert response is not None
         for record in response.json().get("records", []):
             if str(record.get("requested-id")) in found:
-                found[str(record.get("requested-id"))] = _clean_doi(record.get("doi"))
+                found[str(record.get("requested-id"))] = utils.clean_doi(record.get("doi"))
         # Stay under NCBI's three requests a second without an API key
         time.sleep(0.4)
     return found
@@ -682,7 +457,7 @@ def _openalex_pmid_dois(pmids: list[str], open_alex_tokens_file: str) -> dict[st
         except Exception:
             found[pmid] = None
             continue
-        found[pmid] = _clean_doi(work.get("doi"))
+        found[pmid] = utils.clean_doi(work.get("doi"))
     return found
 
 
@@ -716,7 +491,7 @@ def add_primary_and_alternate_dois(
     refs: dict[str, list[tuple[str, str]]] = {}
     for pmcid in pairs["pmcid"].unique().to_list():
         xml = _cached_xml(pmcid, cache_path)
-        root = _parse_xml(xml) if xml and b"published-article" in xml else None
+        root = jats.parse_xml(xml) if xml and b"published-article" in xml else None
         refs[pmcid] = _published_article_refs(root) if root is not None else []
 
     all_refs = [ref for rs in refs.values() for ref in rs if ref[0] != "doi"]
@@ -726,7 +501,9 @@ def add_primary_and_alternate_dois(
 
     published: dict[str, str | None] = {}
     for pmcid, rs in refs.items():
-        dois = [_clean_doi(ref) if kind == "doi" else converted.get(ref) for kind, ref in rs]
+        dois = [
+            utils.clean_doi(ref) if kind == "doi" else converted.get(ref) for kind, ref in rs
+        ]
         published[pmcid] = next((d for d in dois if d), None)
 
     with_published = pairs.with_columns(
@@ -747,103 +524,24 @@ def add_primary_and_alternate_dois(
 
 
 ###############################################################################
-# Annotation sheets for Eva
+# Step 7: the annotation sheet
 
 
-SHEET_COLUMNS = annotation_sheets.SHEET_COLUMNS
-SHEET1 = annotation_sheets.SheetSpec(
-    stem="sheet1-general-40",
-    bands=(annotation_sheets.GENERAL_BAND,),
-    pool=None,
-    sort_by=None,
-    shuffle_draw=False,
-    mix=False,
-)
-SHEET2 = annotation_sheets.SheetSpec(
-    stem="sheet2-availability-40",
-    bands=annotation_sheets.NEAR_MISS_BANDS,
-    pool=annotation_sheets.AVAILABILITY_POOL,
-    sort_by=None,
-    shuffle_draw=False,
-    mix=True,
-)
-SHEET3 = annotation_sheets.SheetSpec(
-    stem="sheet3-body-40",
-    bands=annotation_sheets.NEAR_MISS_BANDS,
-    pool=annotation_sheets.body_link_pool(annotation_sheets.JATS_BODY_SECTIONS),
-    sort_by=None,
-    shuffle_draw=False,
-    mix=True,
-)
-
-
-def _sheet_rows(df: pl.DataFrame, prefix: str) -> pl.DataFrame:
-    return df.with_row_index("row", offset=1).select(
-        (pl.lit(prefix) + pl.col("row").cast(pl.String).str.zfill(3)).alias("pair_id"),
-        "primary_doi",
-        "alternate_doi",
-        ("https://doi.org/" + pl.col("primary_doi")).alias("doi_url"),
+def make_annotation_sheet(
+    scored_path: str = "../rs-graph-pmc-github/outputs/pmc-github-pairs-scored.parquet",
+    hits_path: str = "../rs-graph-pmc-github/outputs/pmc-github-hits.parquet",
+    review_dir: str = "../rs-graph-pmc-github/review",
+    cache_dir: str = f"../rs-graph-pmc-github/{DEFAULT_CACHE_DIR}",
+) -> pl.DataFrame:
+    """Write Eva's link-location sheet for matched pairs; return taken and pool counts."""
+    matched = pl.read_parquet(scored_path).filter(
+        pl.col("enrichment_ok") & (pl.col("armm_label") == "match")
+    )
+    pairs = add_primary_and_alternate_dois(matched, Path(cache_dir)).with_columns(
+        pl.col("pmcid").alias("article_id"),
         ("https://pmc.ncbi.nlm.nih.gov/articles/" + pl.col("pmcid") + "/").alias("article_url"),
-        pl.col("openalex_title").alias("title"),
-        pl.col("publication_date").cast(pl.String).str.slice(0, 4).alias("year"),
-        ("https://github.com/" + pl.col("repo_owner") + "/" + pl.col("repo_name")).alias(
-            "repo_url"
-        ),
-        pl.col("url").alias("original_link_url"),
-        pl.col("sections").list.join("; ").alias("link_sections"),
-        pl.col("contexts").list.first().str.slice(0, 300).alias("link_context"),
-        pl.lit("").alias("label"),
-        pl.lit("").alias("notes"),
-        pl.col("armm_confidence").alias("confidence"),
-        "band",
     )
-
-
-def make_annotation_sheets(
-    scored: pl.DataFrame,
-    out_dir: str | Path,
-    seed: int = DEFAULT_SEED,
-    cache_dir: str | Path | None = None,
-    source: str = "pmc",
-    hits: pl.DataFrame | None = None,
-) -> dict[str, int]:
-    """Write three blind 40-row sheets (general; availability and body near misses) and keys.
-
-    Sheet 3 shows body-section links; `hits` (the per-link table) supplies their contexts.
-    Labels to fill: own code / used or cited / unclear. Returns the row count per band.
-    """
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    matches = scored.filter(pl.col("enrichment_ok") & (pl.col("armm_label") == "match")).sort(
-        "doi", "repo_identifier"
+    hits = pl.read_parquet(hits_path).rename({"pmcid": "article_id"})
+    return annotation_sheet.write_annotation_sheet(
+        pairs, hits, "pmc", Path(review_dir), jats.AVAILABILITY_SECTIONS
     )
-    general, general_counts = annotation_sheets.draw_sheet(matches, SHEET1, seed)
-    near_misses, near_counts = annotation_sheets.draw_sheet(matches, SHEET2, seed)
-    body, body_counts = annotation_sheets.draw_sheet(matches, SHEET3, seed)
-    body = annotation_sheets.attach_body_hits(
-        body, hits, ("pmcid",), annotation_sheets.JATS_BODY_SECTIONS
-    )
-    counts: dict[str, int] = {"sheet1 >=0.9994": general_counts[">=0.9994"]}
-    for number, drawn_counts in ((2, near_counts), (3, body_counts)):
-        for band in SHEET2.bands:
-            pool_size = drawn_counts[f"{band.label}_pool"]
-            if pool_size < band.size:
-                print(f"Band {band.label} has only {pool_size} pairs; taking all of them")
-            counts[f"sheet{number} {band.label}"] = drawn_counts[band.label]
-
-    cache_path = Path(cache_dir) if cache_dir else None
-    for spec, frame, prefix in [
-        (SHEET1, general, f"{source}-g"),
-        (SHEET2, near_misses, f"{source}-a"),
-        (SHEET3, body, f"{source}-b"),
-    ]:
-        rows = _sheet_rows(add_primary_and_alternate_dois(frame, cache_path), prefix)
-        annotation_sheets.write_sheet(
-            rows.select(SHEET_COLUMNS),
-            rows.select(annotation_sheets.KEY_COLUMNS),
-            out_path,
-            source,
-            spec.stem,
-        )
-    print(f"Annotation sheet rows: {counts}")
-    return counts

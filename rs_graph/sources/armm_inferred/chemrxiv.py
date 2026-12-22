@@ -1,6 +1,10 @@
-#!/usr/bin/env python
+"""ChemRxiv (parked): GitHub links in preprint abstracts and PDFs, found through Crossref.
 
-"""GitHub links in ChemRxiv preprints, prepared for ARMM scoring to find article code."""
+Steps: list every ChemRxiv DOI from Crossref, scan abstracts (and PDFs when available) for
+GitHub links, group links into (DOI, repository) pairs, drop pairs RS-Graph already has, and
+enrich through OpenAlex and GitHub so the ARMM can score them elsewhere.
+Outputs and run scripts live in research/rs-graph-chemrxiv/.
+"""
 
 from __future__ import annotations
 
@@ -13,29 +17,22 @@ import time
 from pathlib import Path
 from typing import Any
 
-import backoff
 import polars as pl
-import requests
 
 from ... import types
-from . import pmc
-from . import utils as nsu
+from . import jats, utils
 
 ###############################################################################
 
 SOURCE_NAME = "chemrxiv-github"
 DEFAULT_SAMPLE_SIZE = 1000
 DEFAULT_SEED = 20261222
-DEFAULT_RS_GRAPH_FULL_DIR = nsu.DEFAULT_RS_GRAPH_FULL_DIR
-ARMM_THRESHOLD = nsu.ARMM_THRESHOLD
 CHEMRXIV_DOI_PREFIX = "10.26434"
 OPENALEX_CHEMRXIV_SOURCE = "S4393918830"
 CROSSREF_WORKS_URL = f"https://api.crossref.org/prefixes/{CHEMRXIV_DOI_PREFIX}/works"
 OPENALEX_WORKS_URL = "https://api.openalex.org/works"
 CROSSREF_ROWS = 1000
 CROSSREF_SELECT = "DOI,title,abstract,relation,posted,license,link"
-REQUEST_TIMEOUT_SECONDS = 120
-USER_AGENT = "rs-graph-research-client (https://github.com/evamaxfield/rs-graph)"
 
 # Old Figshare-era DOIs end ".vN"; Atypon-era DOIs end "-vN" or "/vN"
 VERSION_SUFFIX_PATTERN = re.compile(r"(?:\.v|-v|/v)(\d+)$")
@@ -106,12 +103,10 @@ WORKS_SCHEMA: dict[str, Any] = {
 # Step 1: every ChemRxiv DOI from Crossref, latest version per preprint
 
 
-@backoff.on_exception(backoff.expo, requests.RequestException, max_tries=6)
 def _get_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
-    response = requests.get(
-        url, params=params, timeout=REQUEST_TIMEOUT_SECONDS, headers={"User-Agent": USER_AGENT}
-    )
-    response.raise_for_status()
+    """GET a JSON API response."""
+    response = utils.get(url, params)
+    assert response is not None
     return response.json()
 
 
@@ -244,16 +239,16 @@ def openalex_fulltext_counts(
 def links_from_text(text: str | None, section: str) -> list[dict[str, str]]:
     """GitHub URLs in plain text, each with its section and surrounding context."""
     hits: dict[str, dict[str, str]] = {}
-    for url in pmc._urls_in(text):
+    for url in utils.find_github_urls(text):
         if url in hits or text is None:
             continue
         index = text.lower().find(url.lower())
-        start = max(0, index - pmc.CONTEXT_CHARS // 2)
+        start = max(0, index - jats.CONTEXT_CHARS // 2)
         hits[url] = {
             "url": url,
             "section": section,
             "element_tag": "text",
-            "context": text[start : start + pmc.CONTEXT_CHARS],
+            "context": text[start : start + jats.CONTEXT_CHARS],
         }
     return list(hits.values())
 
@@ -281,7 +276,7 @@ def links_from_pdf(pdf_bytes: bytes) -> list[dict[str, str]]:
             continue
         window = " ".join(lines[max(0, i - 2) : i + 3])
         for hit in links_from_text(line, section):
-            hit["context"] = window[: pmc.CONTEXT_CHARS * 2]
+            hit["context"] = window[: jats.CONTEXT_CHARS * 2]
             hit["element_tag"] = "pdf_line"
             hits.append(hit)
     return hits
@@ -289,30 +284,26 @@ def links_from_pdf(pdf_bytes: bytes) -> list[dict[str, str]]:
 
 def scan_pdf_dir(pdf_dir: Path, works: pl.DataFrame) -> pl.DataFrame:
     """Scan local PDFs named <safe doi>.pdf; the files must come from an approved route."""
-    by_name = {nsu.safe_name(doi): doi for doi in works["doi"].to_list()}
+    by_name = {utils.safe_name(doi): doi for doi in works["doi"].to_list()}
     rows: list[dict[str, Any]] = []
     for path in sorted(pdf_dir.glob("*.pdf")):
         doi = by_name.get(path.stem)
         if doi is None:
             continue
-        hits = pmc.parse_links(links_from_pdf(path.read_bytes()))
+        hits = utils.parse_links(links_from_pdf(path.read_bytes()))
         rows.extend({"doi": doi, **hit} for hit in hits)
     return _hits_frame(rows)
 
 
 def _hits_frame(rows: list[dict[str, Any]]) -> pl.DataFrame:
-    schema = {
-        "doi": pl.String,
-        **{k: v for k, v in pmc.HITS_SCHEMA.items() if k not in ("pmcid", "doi")},
-    }
-    return pl.DataFrame(rows, schema=schema)
+    return pl.DataFrame(rows, schema=jats.HITS_SCHEMA)
 
 
 def scan_abstracts(preprints: pl.DataFrame) -> pl.DataFrame:
     """GitHub links in every preprint abstract."""
     rows: list[dict[str, Any]] = []
     for row in preprints.select("doi", "abstract").iter_rows(named=True):
-        hits = pmc.parse_links(links_from_text(row["abstract"], "abstract"))
+        hits = utils.parse_links(links_from_text(row["abstract"], "abstract"))
         rows.extend({"doi": row["doi"], **hit} for hit in hits)
     hits_df = _hits_frame(rows)
     print(f"Abstract GitHub hits: {len(hits_df)} in {hits_df['doi'].n_unique()} preprints")
@@ -328,7 +319,6 @@ def build_pairs(
     hits_df: pl.DataFrame,
     sample_size: int = DEFAULT_SAMPLE_SIZE,
     seed: int = DEFAULT_SEED,
-    rs_graph_full_dir: str | None = None,
 ) -> tuple[pl.DataFrame, dict[str, int]]:
     """Sample preprints with a parsed repo; one row per new (doi, repo) pair."""
     ok_hits = hits_df.filter(pl.col("parse_status") == "ok")
@@ -347,7 +337,7 @@ def build_pairs(
             pl.len().alias("n_mentions"),
             pl.col("context"),
             pl.col("section")
-            .is_in(list(pmc.AVAILABILITY_SECTIONS))
+            .is_in(list(jats.AVAILABILITY_SECTIONS))
             .any()
             .alias("in_availability_statement"),
         )
@@ -362,20 +352,7 @@ def build_pairs(
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
 
     # RS-Graph may hold the preprint under its base DOI or its journal DOI
-    kept = nsu.drop_existing_rs_graph_pairs(
-        pairs, rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR
-    )
-    for column in ("base_doi", "published_doi"):
-        alt = kept.select(pl.col(column).alias("doi"), "repo_identifier").drop_nulls()
-        known = nsu.drop_existing_rs_graph_pairs(
-            alt, rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR
-        )
-        dropped = alt.join(
-            known.select("doi", "repo_identifier"), on=["doi", "repo_identifier"], how="anti"
-        )
-        kept = kept.join(
-            dropped.rename({"doi": column}), on=[column, "repo_identifier"], how="anti"
-        )
+    kept = utils.drop_pairs_already_in_rs_graph(pairs, ("doi", "base_doi", "published_doi"))
     stats = {
         "eligible_preprints": len(eligible),
         "sampled_preprints": len(sampled),
@@ -399,7 +376,7 @@ def enrich_pairs(
     """Fetch OpenAlex and GitHub data; try the version DOI, then the base DOI, in OpenAlex."""
     rows = pairs.to_dicts()
     tried = sorted({r["doi"] for r in rows})
-    articles = nsu.fetch_articles(tried, open_alex_tokens_file, cache_dir)
+    articles = utils.fetch_articles(tried, open_alex_tokens_file, cache_dir, SOURCE_NAME)
     retry = sorted(
         {
             r["base_doi"]
@@ -410,9 +387,14 @@ def enrich_pairs(
         }
     )
     if retry:
-        articles.update(nsu.fetch_articles(retry, open_alex_tokens_file, cache_dir))
-    repos = nsu.fetch_repos(
-        sorted({(r["repo_owner"], r["repo_name"]) for r in rows}), github_tokens_file, cache_dir
+        articles.update(
+            utils.fetch_articles(retry, open_alex_tokens_file, cache_dir, SOURCE_NAME)
+        )
+    repos = utils.fetch_repos(
+        sorted({(r["repo_owner"], r["repo_name"]) for r in rows}),
+        github_tokens_file,
+        cache_dir,
+        SOURCE_NAME,
     )
 
     out: list[dict[str, Any]] = []
@@ -428,7 +410,7 @@ def enrich_pairs(
         elif isinstance(repo, types.ErrorResult):
             record.update(enrichment_ok=False, error_step=repo.step, error=repo.error)
         else:
-            fields = nsu.enriched_fields({"arxiv_id": ""}, article, repo)
+            fields = utils.enriched_fields({"arxiv_id": ""}, article, repo)
             fields.pop("readme_mentions_arxiv_id", None)
             record.update(enrichment_ok=True, error_step=None, error=None, **fields)
         out.append(record)
@@ -442,12 +424,12 @@ def export_armm_inputs(enriched: pl.DataFrame, cache_dir: Path, out_path: Path) 
     count = 0
     with open(out_path, "w") as f:
         for row in enriched.filter(pl.col("enrichment_ok")).iter_rows(named=True):
-            doi = nsu.safe_name(row["openalex_doi_used"])
-            repo = nsu.safe_name(row["repo_identifier"])
+            doi = utils.safe_name(row["openalex_doi_used"])
+            repo = utils.safe_name(row["repo_identifier"])
             article = pickle.loads((cache_dir / "articles" / f"{doi}.pkl").read_bytes())
             github = pickle.loads((cache_dir / "repos" / f"{repo}.pkl").read_bytes())
-            pair = nsu.build_armm_input(article, github)
-            text = nsu.armm_input_text(pair)
+            pair = utils.build_armm_input(article, github)
+            text = utils.armm_input_text(pair)
             key = {"doi": row["doi"], "repo_identifier": row["repo_identifier"]}
             f.write(json.dumps({**key, "text": text}) + "\n")
             count += 1

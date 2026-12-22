@@ -1,6 +1,12 @@
 #!/usr/bin/env python
 
-"""GitHub links in bioRxiv preprint JATS XML (MECA packages on S3), scored with the ARMM."""
+"""bioRxiv: GitHub links in full-text JATS XML, read from the MECA zips on S3.
+
+Steps: list the bucket, scan a random sample of preprints for GitHub links by section, group
+links into (DOI, repository) pairs, drop pairs RS-Graph already has (by preprint or published
+DOI), enrich through OpenAlex and GitHub, score with the ARMM, and write Eva's annotation sheet.
+Outputs and run scripts live in research/rs-graph-biorxiv/.
+"""
 
 from __future__ import annotations
 
@@ -19,9 +25,7 @@ import requests
 from tqdm import tqdm
 
 from ... import types
-from . import annotation_sheet as annotation_sheets
-from . import pmc
-from . import utils as nsu
+from . import annotation_sheet, jats, utils
 
 ###############################################################################
 
@@ -32,15 +36,13 @@ BUCKET_REGION = "us-east-1"
 DEFAULT_SAMPLE_SIZE = 1000
 DEFAULT_SEED = 20261222
 DEFAULT_SCAN_SIZE = 8000
-DEFAULT_RS_GRAPH_FULL_DIR = nsu.DEFAULT_RS_GRAPH_FULL_DIR
-ARMM_THRESHOLD = nsu.ARMM_THRESHOLD
 FETCH_WORKERS = 32
 RANGE_BLOCK_BYTES = 256 * 1024
 BIORXIV_API = "https://api.biorxiv.org/details"
 API_WORKERS = 4
 API_TIMEOUT_SECONDS = 30
 
-PairKey = nsu.PairKey
+PairKey = utils.PairKey
 
 ARTICLES_SCHEMA: dict[str, Any] = {
     "meca_key": pl.String,
@@ -56,18 +58,7 @@ ARTICLES_SCHEMA: dict[str, Any] = {
     "n_parsed_repos": pl.Int64,
     "fetch_ok": pl.Boolean,
 }
-HITS_SCHEMA: dict[str, Any] = {
-    "meca_key": pl.String,
-    "doi": pl.String,
-    "url": pl.String,
-    "section": pl.String,
-    "element_tag": pl.String,
-    "context": pl.String,
-    "parse_status": pl.String,
-    "repo_owner": pl.String,
-    "repo_name": pl.String,
-    "repo_identifier": pl.String,
-}
+HITS_SCHEMA: dict[str, Any] = {"meca_key": pl.String, **jats.HITS_SCHEMA}
 
 ###############################################################################
 # Steps 1-2: bucket listing and scan frame
@@ -170,7 +161,7 @@ def fetch_jats(key: str, size: int, cache_dir: Path) -> bytes | None:
     """Fetch and cache one MECA's JATS XML (gzip), reading only the bytes it needs."""
     xml_dir = cache_dir / "xml"
     xml_dir.mkdir(parents=True, exist_ok=True)
-    xml_path = xml_dir / f"{nsu.safe_name(key)}.xml.gz"
+    xml_path = xml_dir / f"{utils.safe_name(key)}.xml.gz"
     if xml_path.exists():
         return gzip.decompress(xml_path.read_bytes())
 
@@ -183,7 +174,7 @@ def fetch_jats(key: str, size: int, cache_dir: Path) -> bytes | None:
             xml = zf.read(member)
     except zipfile.BadZipFile:
         return None
-    nsu.write_atomic(xml_path, gzip.compress(xml))
+    utils.write_atomic(xml_path, gzip.compress(xml))
     return xml
 
 
@@ -193,7 +184,7 @@ def fetch_jats(key: str, size: int, cache_dir: Path) -> bytes | None:
 
 def _first_text(root: Any, tag: str, **attrs: str) -> str | None:
     for el in root.iter():
-        if pmc._local(el) == tag and all(el.get(k) == v for k, v in attrs.items()):
+        if jats.local(el) == tag and all(el.get(k) == v for k, v in attrs.items()):
             text = " ".join("".join(el.itertext()).split())
             if text:
                 return text
@@ -203,17 +194,17 @@ def _first_text(root: Any, tag: str, **attrs: str) -> str | None:
 def _article_fields(root: Any) -> dict[str, Any]:
     year: int | None = None
     for el in root.iter():
-        if pmc._local(el) == "pub-date":
-            value = pmc._child_text(el, "year")
+        if jats.local(el) == "pub-date":
+            value = jats.child_text(el, "year")
             if value.isdigit():
                 year = int(value)
                 break
-    body = next((el for el in root.iter() if pmc._local(el) == "body"), None)
+    body = next((el for el in root.iter() if jats.local(el) == "body"), None)
     n_paragraphs = (
-        sum(1 for el in body.iter() if pmc._local(el) == "p") if body is not None else 0
+        sum(1 for el in body.iter() if jats.local(el) == "p") if body is not None else 0
     )
     return {
-        "doi": pmc._clean_doi(_first_text(root, "article-id", **{"pub-id-type": "doi"})),
+        "doi": utils.clean_doi(_first_text(root, "article-id", **{"pub-id-type": "doi"})),
         "article_version": _first_text(root, "article-version"),
         "pub_year": year,
         "subject": _first_text(root, "subj-group", **{"subj-group-type": "hwp-journal-coll"}),
@@ -243,14 +234,14 @@ def _scan_one(
         xml = fetch_jats(key, size, cache_dir)
     except Exception:
         xml = None
-    root = pmc._parse_xml(xml) if xml is not None else None
+    root = jats.parse_xml(xml) if xml is not None else None
     if root is None:
         return article, []
 
     article.update(_article_fields(root), fetch_ok=True)
     hits = [
         {"meca_key": key, "doi": article["doi"], **parsed}
-        for parsed in pmc.parse_links(pmc._extract_from_root(root))
+        for parsed in utils.parse_links(jats.extract_github_links(root))
     ]
     article["n_github_hits"] = len(hits)
     article["n_parsed_repos"] = len(
@@ -304,12 +295,12 @@ def fetch_published_dois(dois: list[str], cache_dir: Path | None) -> dict[str, s
     """Return each preprint DOI's published journal DOI, or None if not published (yet)."""
 
     def _one(doi: str) -> str | None:
-        path = cache_dir / "api" / f"{nsu.safe_name(doi)}.pkl" if cache_dir else None
-        records = nsu.run_cached(path, lambda: _api_details(doi))
+        path = cache_dir / "api" / f"{utils.safe_name(doi)}.pkl" if cache_dir else None
+        records = utils.run_cached(path, lambda: _api_details(doi))
         published = [
             r.get("published") for r in records if r.get("published") not in (None, "", "NA")
         ]
-        return pmc._clean_doi(published[-1]) if published else None
+        return utils.clean_doi(published[-1]) if published else None
 
     with ThreadPoolExecutor(max_workers=API_WORKERS) as executor:
         results = list(
@@ -322,16 +313,11 @@ def fetch_published_dois(dois: list[str], cache_dir: Path | None) -> dict[str, s
 # Step 6: sample, build pairs, drop pairs already in RS-Graph
 
 
-def _existing_pairs(full_dir: Path) -> pl.DataFrame:
-    return nsu.load_existing_pairs(full_dir)
-
-
 def sample_articles(
     articles_df: pl.DataFrame,
     hits_df: pl.DataFrame,
     sample_size: int = DEFAULT_SAMPLE_SIZE,
     seed: int = DEFAULT_SEED,
-    rs_graph_full_dir: str | None = None,
     cache_dir: Path | None = None,
 ) -> tuple[pl.DataFrame, dict[str, int]]:
     """Sample preprints with a parsed repo and return one row per new (doi, repo) pair."""
@@ -362,7 +348,7 @@ def sample_articles(
             pl.len().alias("n_mentions"),
             pl.col("context").alias("contexts"),
             pl.col("section")
-            .is_in(list(pmc.AVAILABILITY_SECTIONS))
+            .is_in(list(jats.AVAILABILITY_SECTIONS))
             .any()
             .alias("in_availability_statement"),
         )
@@ -377,22 +363,7 @@ def sample_articles(
         .alias("published_doi")
     )
 
-    full_dir = Path(rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR)
-    existing = _existing_pairs(full_dir)
-    existing_published = existing.rename({"doi": "published_doi"}).with_columns(
-        pl.lit(True).alias("published_pair_in_rs_graph")
-    )
-    pairs = pairs.join(
-        existing_published, on=["published_doi", "repo_identifier"], how="left"
-    ).with_columns(pl.col("published_pair_in_rs_graph").fill_null(False))
-    kept = pairs.join(existing, on=["doi", "repo_identifier"], how="anti")
-    dropped_preprint = len(pairs) - len(kept)
-    dropped_published = int(kept["published_pair_in_rs_graph"].sum())
-    kept = kept.filter(~pl.col("published_pair_in_rs_graph"))
-    print(
-        f"Dropped as already in RS-Graph: {dropped_preprint} by preprint DOI, "
-        f"{dropped_published} by published DOI; remaining: {len(kept)}"
-    )
+    kept = utils.drop_pairs_already_in_rs_graph(pairs, ("doi", "published_doi"))
 
     stats = {
         "scanned_mecas": len(articles_df),
@@ -400,16 +371,13 @@ def sample_articles(
         "sampled_preprints": len(sampled),
         "candidate_pairs": len(pairs),
         "pairs_with_published_doi": int(pairs["published_doi"].is_not_null().sum()),
-        "dropped_existing_preprint_doi": dropped_preprint,
-        "dropped_existing_published_doi": dropped_published,
+        "dropped_existing": len(pairs) - len(kept),
     }
     return kept, stats
 
 
 ###############################################################################
 # Step 7: enrich and build ARMM input text (author-developer matching skipped)
-
-ARMM_MODEL = "evamxb/binary-article-repo-em-clf-optimized"
 
 
 def prepare_pairs(
@@ -419,21 +387,19 @@ def prepare_pairs(
     seed: int = DEFAULT_SEED,
     github_tokens_file: str = ".github-tokens.yml",
     open_alex_tokens_file: str = ".open-alex-tokens.yml",
-    rs_graph_full_dir: str | None = None,
     cache_dir: Path | None = None,
 ) -> tuple[pl.DataFrame, dict[str, int], list[types.ErrorResult]]:
     """Sample, dedup and enrich pairs; return them with the ARMM input text, ready to score."""
-    pairs, stats = sample_articles(
-        articles_df, hits_df, sample_size, seed, rs_graph_full_dir, cache_dir
-    )
+    pairs, stats = sample_articles(articles_df, hits_df, sample_size, seed, cache_dir)
     pair_rows = pairs.to_dicts()
-    articles = nsu.fetch_articles(
-        sorted({row["doi"] for row in pair_rows}), open_alex_tokens_file, cache_dir
+    articles = utils.fetch_articles(
+        sorted({row["doi"] for row in pair_rows}), open_alex_tokens_file, cache_dir, SOURCE_NAME
     )
-    repos = nsu.fetch_repos(
+    repos = utils.fetch_repos(
         sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
         github_tokens_file,
         cache_dir,
+        SOURCE_NAME,
     )
 
     errors: dict[PairKey, types.ErrorResult] = {}
@@ -449,7 +415,7 @@ def prepare_pairs(
         elif isinstance(repo_result, types.ErrorResult):
             errors[key] = repo_result
         else:
-            built = nsu.build_model_inputs(
+            built = utils.build_model_inputs(
                 key, article_result, repo_result, SOURCE_NAME, with_text=True
             )
             if isinstance(built, types.ErrorResult):
@@ -477,17 +443,6 @@ def prepare_pairs(
 # Step 8: score and attach
 
 
-def score_texts(texts: list[str], batch_size: int = 64) -> list[dict[str, Any]]:
-    """Score ARMM input texts with the same pipeline call sci_soft_models makes."""
-    from transformers import pipeline
-
-    clf = pipeline("text-classification", model=ARMM_MODEL, trust_remote_code=True)
-    out: list[dict[str, Any]] = []
-    for start in tqdm(range(0, len(texts), batch_size), desc="ARMM batches"):
-        out.extend(clf(texts[start : start + batch_size]))
-    return out
-
-
 def attach_scores(table: pl.DataFrame, scores: pl.DataFrame) -> pl.DataFrame:
     """Join (doi, repo_identifier, label, score) rows onto the prepared pairs."""
     from sci_soft_models.binary_article_repo_em import get_model_details
@@ -507,7 +462,10 @@ def attach_scores(table: pl.DataFrame, scores: pl.DataFrame) -> pl.DataFrame:
             pl.lit(details.version).alias("armm_model_version"),
         )
         .with_columns(
-            ((pl.col("armm_label") == "match") & (pl.col("armm_confidence") >= ARMM_THRESHOLD))
+            (
+                (pl.col("armm_label") == "match")
+                & (pl.col("armm_confidence") >= utils.ARMM_THRESHOLD)
+            )
             .fill_null(False)
             .alias("pass_09994")
         )
@@ -522,7 +480,6 @@ def run_sample(
     seed: int = DEFAULT_SEED,
     github_tokens_file: str = ".github-tokens.yml",
     open_alex_tokens_file: str = ".open-alex-tokens.yml",
-    rs_graph_full_dir: str | None = None,
     cache_dir: str | None = None,
     stats: dict[str, int] | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, list[types.ErrorResult]]:
@@ -536,129 +493,47 @@ def run_sample(
         seed,
         github_tokens_file,
         open_alex_tokens_file,
-        rs_graph_full_dir,
         cache_path,
     )
     if stats is not None:
         stats.update(sample_stats)
     ready = table.filter(pl.col("armm_text").is_not_null())
-    results = score_texts(ready["armm_text"].to_list())
+    results = utils.score_armm_texts(ready["armm_text"].to_list())
     scores = ready.select("doi", "repo_identifier").with_columns(
-        pl.Series("label", [r["label"] for r in results]),
-        pl.Series("score", [float(r["score"]) for r in results]),
+        pl.Series("label", [label for label, _ in results]),
+        pl.Series("score", [score for _, score in results]),
     )
     return attach_scores(table, scores), articles_df, hits_df, errors
 
 
 ###############################################################################
-# Annotation sheets for Eva (blind: confidences go to separate key files)
-
-ANNOTATION_SEED = 20261222
-ANNOTATION_ROWS = annotation_sheets.SHEET_SIZE
-ANNOTATION_LABELS = "own code | used or cited | unclear"
+# Step 9: the annotation sheet
 
 
-def _annotation_rows(pairs: pl.DataFrame, prefix: str) -> tuple[pl.DataFrame, pl.DataFrame]:
-    has_published = pl.col("published_doi").is_not_null()
-    rows = pairs.with_row_index("i", offset=1).with_columns(
-        (pl.lit(f"{prefix}-") + pl.col("i").cast(pl.String).str.zfill(3)).alias("pair_id"),
-        pl.when(has_published)
-        .then(pl.col("published_doi"))
-        .otherwise(pl.col("doi"))
-        .alias("primary_doi"),
-        pl.when(has_published).then(pl.col("doi")).otherwise(pl.lit("")).alias("alternate_doi"),
-    )
-    sheet = rows.select(
-        "pair_id",
-        "primary_doi",
-        "alternate_doi",
-        ("https://doi.org/" + pl.col("primary_doi")).alias("doi_url"),
-        ("https://www.biorxiv.org/content/" + pl.col("doi")).alias("article_url"),
-        pl.col("openalex_title").alias("title"),
-        pl.col("publication_date").cast(pl.String).str.slice(0, 4).alias("year"),
-        "repo_url",
-        pl.col("url").alias("original_link_url"),
-        pl.col("sections").list.join("; ").alias("link_sections"),
-        pl.col("contexts")
-        .list.unique(maintain_order=True)
-        .list.join(" ... ")
-        .alias("link_context"),
-        pl.lit("").alias("label"),
-        pl.lit("").alias("notes"),
-    )
-    key = rows.select("pair_id", pl.col("armm_confidence").alias("confidence"), "band")
-    return sheet, key
-
-
-def make_annotation_sheets(
+def make_annotation_sheet(
     scored_path: str = "../rs-graph-biorxiv/outputs/biorxiv-github-pairs-scored.parquet",
+    hits_path: str = "../rs-graph-biorxiv/outputs/ec2-scan/biorxiv-github-hits.parquet",
     review_dir: str = "../rs-graph-biorxiv/review",
-    n_rows: int = ANNOTATION_ROWS,
-    seed: int = ANNOTATION_SEED,
-    hits: pl.DataFrame | None = None,
-) -> dict[str, int]:
-    """Write three blind 40-row sheets plus keys (general, availability, body).
-
-    Sheet 3 shows body-section links outside availability statements; `hits` (the per-link
-    table) supplies their URLs and contexts.
-
-    Labels: own code | used or cited | unclear. github.io links count; repo_url is the
-    reconstructed github.com form. A band with too few pairs is taken whole, never topped up.
-    """
-    scored = pl.read_parquet(scored_path).filter(pl.col("armm_label") == "match")
-    out = Path(review_dir)
-    out.mkdir(parents=True, exist_ok=True)
-
-    sheet1_spec = annotation_sheets.SheetSpec(
-        stem=f"sheet1-general-{n_rows}",
-        bands=(annotation_sheets.Band(">=0.9994", ARMM_THRESHOLD, None, n_rows),),
-        pool=None,
-        sort_by=None,
-        shuffle_draw=True,
-        mix=False,
+) -> pl.DataFrame:
+    """Write Eva's link-location sheet for matched pairs; return taken and pool counts."""
+    has_published_doi = pl.col("published_doi").is_not_null()
+    pairs = (
+        pl.read_parquet(scored_path)
+        .filter(pl.col("armm_label") == "match")
+        .with_columns(
+            pl.col("meca_key").alias("article_id"),
+            pl.when(has_published_doi)
+            .then(pl.col("published_doi"))
+            .otherwise(pl.col("doi"))
+            .alias("primary_doi"),
+            pl.when(has_published_doi).then(pl.col("doi")).alias("alternate_doi"),
+            ("https://www.biorxiv.org/content/" + pl.col("doi")).alias("article_url"),
+        )
     )
-    per_band = n_rows // len(annotation_sheets.NEAR_MISS_BANDS)
-    sheet2_spec = annotation_sheets.SheetSpec(
-        stem=f"sheet2-availability-{n_rows}",
-        bands=tuple(
-            annotation_sheets.Band(b.label, b.low, b.high, per_band)
-            for b in annotation_sheets.NEAR_MISS_BANDS
-        ),
-        pool=annotation_sheets.AVAILABILITY_POOL,
-        sort_by=None,
-        shuffle_draw=True,
-        mix=True,
+    hits = pl.read_parquet(hits_path).rename({"meca_key": "article_id"})
+    return annotation_sheet.write_annotation_sheet(
+        pairs, hits, "biorxiv", Path(review_dir), jats.AVAILABILITY_SECTIONS
     )
-    sheet3_spec = annotation_sheets.SheetSpec(
-        stem=f"sheet3-body-{n_rows}",
-        bands=sheet2_spec.bands,
-        pool=annotation_sheets.body_link_pool(annotation_sheets.JATS_BODY_SECTIONS),
-        sort_by=None,
-        shuffle_draw=True,
-        mix=True,
-    )
-    general, general_counts = annotation_sheets.draw_sheet(scored, sheet1_spec, seed)
-    availability, availability_counts = annotation_sheets.draw_sheet(scored, sheet2_spec, seed)
-    body, body_counts = annotation_sheets.draw_sheet(scored, sheet3_spec, seed)
-    body = annotation_sheets.attach_body_hits(
-        body, hits, ("meca_key",), annotation_sheets.JATS_BODY_SECTIONS
-    )
-    counts: dict[str, int] = {">=0.9994": general_counts[">=0.9994"]}
-    for band in sheet2_spec.bands:
-        counts[band.label] = availability_counts[band.label]
-    for band in sheet3_spec.bands:
-        counts[f"sheet3 {band.label}"] = body_counts[band.label]
-        counts[f"sheet3 {band.label} pool"] = body_counts[f"{band.label}_pool"]
-
-    for spec, frame, prefix in [
-        (sheet1_spec, general, "bx-g"),
-        (sheet2_spec, availability, "bx-a"),
-        (sheet3_spec, body, "bx-b"),
-    ]:
-        sheet, key = _annotation_rows(frame, prefix)
-        annotation_sheets.write_sheet(sheet, key, out, SERVER, spec.stem)
-    print(f"Annotation rows by band: {counts}")
-    return counts
 
 
 ###############################################################################
@@ -671,7 +546,6 @@ def get_dataset(
     seed: int = DEFAULT_SEED,
     github_tokens_file: str = ".github-tokens.yml",
     open_alex_tokens_file: str = ".open-alex-tokens.yml",
-    rs_graph_full_dir: str | None = None,
     cache_dir: str | None = None,
     **kwargs: Any,
 ) -> types.SuccessAndErroredResultsLists[types.BasicRepositoryDocumentPair]:
@@ -683,7 +557,6 @@ def get_dataset(
         seed=seed,
         github_tokens_file=github_tokens_file,
         open_alex_tokens_file=open_alex_tokens_file,
-        rs_graph_full_dir=rs_graph_full_dir,
         cache_dir=cache_dir,
     )
     pairs = [
@@ -702,9 +575,10 @@ def get_dataset(
             },
         )
         for row in scored.filter(
-            (pl.col("armm_label") == "match") & (pl.col("armm_confidence") >= ARMM_THRESHOLD)
+            (pl.col("armm_label") == "match")
+            & (pl.col("armm_confidence") >= utils.ARMM_THRESHOLD)
         ).to_dicts()
     ]
-    print(f"Total matched at >= {ARMM_THRESHOLD}: {len(pairs)}")
+    print(f"Total matched at >= {utils.ARMM_THRESHOLD}: {len(pairs)}")
     print(f"Total errored: {len(errors)}")
     return types.SuccessAndErroredResultsLists(successful_results=pairs, errored_results=errors)

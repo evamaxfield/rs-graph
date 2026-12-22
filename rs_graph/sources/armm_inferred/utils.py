@@ -1,9 +1,10 @@
 #!/usr/bin/env python
 
-"""Helpers shared by the new-source GitHub link modules (enrichment, scoring)."""
+"""Helpers shared by the armm_inferred sources: RS-Graph dedup, enrichment and ARMM scoring."""
 
 from __future__ import annotations
 
+import functools
 import itertools
 import os
 import pickle
@@ -18,11 +19,12 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import backoff
 import polars as pl
 import requests
 from tqdm import tqdm
 
-# types, code_host_parsing and sci_soft_models load lazily so scan steps run without them
+# Heavy imports load inside the functions that use them, so scan steps run without them
 if TYPE_CHECKING:
     from sci_soft_models import binary_article_repo_em, dev_author_em
 
@@ -30,14 +32,26 @@ if TYPE_CHECKING:
 
 ###############################################################################
 
-ENRICHMENT_SOURCE = "pwc-unofficial"
-DEFAULT_RS_GRAPH_FULL_DIR = "rs-graph-v2-hf-upload/full"
+RS_GRAPH_HF_DATASET = "sci-soft-collections/rs-graph-v2-full"
+USER_AGENT = "rs-graph-research-client (https://github.com/evamaxfield/rs-graph)"
 OPEN_ALEX_MAX_THREADS = 4
 ARMM_BATCH_SIZE = 64
+ARMM_HF_MODEL = "evamxb/binary-article-repo-em-clf-optimized"
 ADAMM_MATCH_THRESHOLD = 0.97
 ARMM_THRESHOLD = 0.9994
+HTTP_TIMEOUT_SECONDS = 60
 
 PairKey = tuple[str, str]
+
+GITHUB_HOST = r"(?:[a-z0-9-]+\.github\.(?:io|com)|github\.com)"
+# A link ends at whitespace, quotes, brackets, or the LaTeX and PDF characters in this set
+URL_STOP_CHARACTERS = r"\s<>\"'\])}{\\|^`\u200b"
+GITHUB_URL_PATTERN = re.compile(
+    rf"(?<![A-Za-z0-9@])(?:https?://)?(?:www\.)?{GITHUB_HOST}/[^{URL_STOP_CHARACTERS}]*",
+    re.IGNORECASE,
+)
+# Punctuation that belongs to the sentence around a link, not to the link
+TRAILING_PUNCTUATION = ".,;:)]}'\"~\u201d\u2019>"
 
 README_FLAG_PATTERNS: dict[str, re.Pattern[str]] = {
     "readme_mentions_unofficial": re.compile(r"\bun-?official\b", re.IGNORECASE),
@@ -51,89 +65,61 @@ README_FLAG_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 ###############################################################################
-# Existing RS-Graph pairs
+# RS-Graph dedup
 
 
-def load_existing_pairs(full_dir: Path, include_alternate_dois: bool = False) -> pl.DataFrame:
-    """Return RS-Graph's unique (doi, repo_identifier) pairs, lowercased."""
-    documents = pl.read_parquet(full_dir / "document.parquet", columns=["id", "doi"]).rename(
-        {"id": "document_id"}
-    )
-    if include_alternate_dois:
-        alternates = pl.read_parquet(
-            full_dir / "document_alternate_doi.parquet", columns=["document_id", "doi"]
-        )
-        documents = pl.concat([documents, alternates])
-    repositories = pl.read_parquet(
-        full_dir / "repository.parquet", columns=["id", "owner", "name"]
-    ).select(
+@functools.cache
+def load_rs_graph_table(table: str) -> pl.DataFrame:
+    """Return one RS-Graph table from Hugging Face (cached on disk after the first download)."""
+    from datasets import Dataset, load_dataset
+
+    dataset = load_dataset(RS_GRAPH_HF_DATASET, table, split="train")
+    assert isinstance(dataset, Dataset)
+    return pl.DataFrame(dataset.data.table)
+
+
+def rs_graph_pairs() -> pl.DataFrame:
+    """Return RS-Graph's lowercased (doi, repo_identifier) pairs, alternate DOIs included."""
+    documents = load_rs_graph_table("document").select(pl.col("id").alias("document_id"), "doi")
+    alternates = load_rs_graph_table("document_alternate_doi").select("document_id", "doi")
+    repositories = load_rs_graph_table("repository").select(
         pl.col("id").alias("repository_id"),
         (pl.col("owner") + "/" + pl.col("name")).str.to_lowercase().alias("repo_identifier"),
     )
-    links = pl.read_parquet(
-        full_dir / "document_repository_link.parquet", columns=["document_id", "repository_id"]
+    links = load_rs_graph_table("document_repository_link").select(
+        "document_id", "repository_id"
     )
     return (
-        links.join(documents.with_columns(pl.col("doi").str.to_lowercase()), on="document_id")
+        links.join(pl.concat([documents, alternates]), on="document_id")
         .join(repositories, on="repository_id")
-        .select("doi", "repo_identifier")
+        .select(pl.col("doi").str.to_lowercase(), "repo_identifier")
         .unique()
     )
 
 
-def drop_existing_rs_graph_pairs(
-    df: pl.DataFrame,
-    rs_graph_full_dir: str | None = None,
+def drop_pairs_already_in_rs_graph(
+    pairs: pl.DataFrame, doi_columns: tuple[str, ...] = ("doi",)
 ) -> pl.DataFrame:
-    """Drop pairs already in RS-Graph and flag paper and repo overlap."""
-    full_dir = Path(rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR)
+    """Drop pairs RS-Graph has under any DOI column; flag kept pairs sharing a paper or repo."""
+    existing = rs_graph_pairs()
+    print(f"RS-Graph (doi, repo) pairs, alternate DOIs included: {len(existing)}")
 
-    documents = pl.read_parquet(full_dir / "document.parquet", columns=["id", "doi"]).rename(
-        {"id": "document_id"}
-    )
-    repositories = pl.read_parquet(
-        full_dir / "repository.parquet", columns=["id", "owner", "name"]
-    ).rename({"id": "repository_id"})
-    links = pl.read_parquet(
-        full_dir / "document_repository_link.parquet",
-        columns=["document_id", "repository_id", "dataset_source_id"],
-    )
-    sources = pl.read_parquet(full_dir / "dataset_source.parquet", columns=["id", "name"])
+    kept = pairs
+    for doi_column in doi_columns:
+        kept = kept.join(
+            existing.rename({"doi": doi_column}), on=[doi_column, "repo_identifier"], how="anti"
+        )
+    print(f"Dropped as already in RS-Graph: {len(pairs) - len(kept)}; remaining: {len(kept)}")
 
-    documents = documents.with_columns(pl.col("doi").str.to_lowercase())
-    repositories = repositories.with_columns(
-        (pl.col("owner") + "/" + pl.col("name")).str.to_lowercase().alias("repo_identifier")
-    )
-
-    existing_pairs = (
-        links.join(documents, on="document_id")
-        .join(repositories, on="repository_id")
-        .select("doi", "repo_identifier")
-        .unique()
-    )
-    pwc_source_ids = sources.filter(pl.col("name") == "pwc")["id"].to_list()
-    pwc_doc_ids = links.filter(pl.col("dataset_source_id").is_in(pwc_source_ids))[
-        "document_id"
-    ].unique()
-    pwc_dois = documents.filter(pl.col("document_id").is_in(pwc_doc_ids))["doi"]
-    print(f"RS-Graph existing (doi, repo) pairs: {len(existing_pairs)}")
-
-    kept = df.join(existing_pairs, on=["doi", "repo_identifier"], how="anti")
-    print(f"Dropped as already in RS-Graph: {len(df) - len(kept)}; remaining: {len(kept)}")
-
-    kept = kept.with_columns(
-        pl.col("doi").is_in(documents["doi"].implode()).alias("paper_in_rs_graph"),
-        pl.col("doi").is_in(pwc_dois.implode()).alias("paper_has_rs_graph_pwc_link"),
+    # A kept pair can still share its paper or its repository with a different RS-Graph pair
+    return kept.with_columns(
+        pl.any_horizontal(
+            pl.col(c).is_in(existing["doi"].implode()) for c in doi_columns
+        ).alias("paper_in_rs_graph"),
         pl.col("repo_identifier")
-        .is_in(repositories["repo_identifier"].implode())
+        .is_in(existing["repo_identifier"].implode())
         .alias("repo_in_rs_graph"),
     )
-    print(
-        f"Paper in RS-Graph: {kept['paper_in_rs_graph'].sum()}; "
-        f"paper has RS-Graph pwc link: {kept['paper_has_rs_graph_pwc_link'].sum()}; "
-        f"repo in RS-Graph: {kept['repo_in_rs_graph'].sum()}"
-    )
-    return kept
 
 
 ###############################################################################
@@ -141,6 +127,7 @@ def drop_existing_rs_graph_pairs(
 
 
 def safe_name(key: str) -> str:
+    """Return a string safe to use as a cache file name."""
     return re.sub(r"[^A-Za-z0-9._-]", "_", key)
 
 
@@ -148,6 +135,7 @@ def run_cached(
     cache_path: Path | None,
     fetch: Callable[[], Any],
 ) -> Any:
+    """Return the pickled result at `cache_path` if there is one; else fetch and pickle it."""
     if cache_path is not None and cache_path.exists():
         with open(cache_path, "rb") as f:
             return pickle.load(f)
@@ -163,7 +151,7 @@ def fetch_articles(
     dois: list[str],
     open_alex_tokens_file: str,
     cache_dir: Path | None,
-    source: str = ENRICHMENT_SOURCE,
+    source: str,
 ) -> dict[str, types.OpenAlexResultModels | types.ErrorResult]:
     from ... import types
     from ...bin import pipeline_utils
@@ -173,7 +161,7 @@ def fetch_articles(
     token_cycle = itertools.cycle(tokens)
     token_lock = threading.Lock()
 
-    def _one(doi: str) -> types.OpenAlexResultModels | types.ErrorResult:
+    def _fetch_one_article(doi: str) -> types.OpenAlexResultModels | types.ErrorResult:
         def _fetch() -> types.OpenAlexResultModels | types.ErrorResult:
             with token_lock:
                 token = next(token_cycle)
@@ -201,7 +189,11 @@ def fetch_articles(
 
     with ThreadPoolExecutor(max_workers=OPEN_ALEX_MAX_THREADS) as executor:
         results = list(
-            tqdm(executor.map(_one, dois), total=len(dois), desc="Fetching OpenAlex articles")
+            tqdm(
+                executor.map(_fetch_one_article, dois),
+                total=len(dois),
+                desc="Fetching OpenAlex articles",
+            )
         )
     return dict(zip(dois, results, strict=True))
 
@@ -210,7 +202,7 @@ def fetch_repos(
     repos: list[tuple[str, str]],
     github_tokens_file: str,
     cache_dir: Path | None,
-    source: str = ENRICHMENT_SOURCE,
+    source: str,
 ) -> dict[str, types.GitHubResultModels | types.ErrorResult]:
     from gh_tokens_loader import GitHubTokensCycler
 
@@ -221,7 +213,9 @@ def fetch_repos(
     n_tokens = len(cycler)
     token_lock = threading.Lock()
 
-    def _one(owner_and_name: tuple[str, str]) -> types.GitHubResultModels | types.ErrorResult:
+    def _fetch_one_repo(
+        owner_and_name: tuple[str, str],
+    ) -> types.GitHubResultModels | types.ErrorResult:
         owner, name = owner_and_name
 
         def _fetch() -> types.GitHubResultModels | types.ErrorResult:
@@ -257,7 +251,11 @@ def fetch_repos(
 
     with ThreadPoolExecutor(max_workers=n_tokens) as executor:
         results = list(
-            tqdm(executor.map(_one, repos), total=len(repos), desc="Fetching GitHub repos")
+            tqdm(
+                executor.map(_fetch_one_repo, repos),
+                total=len(repos),
+                desc="Fetching GitHub repos",
+            )
         )
     return {
         f"{owner}/{name}".lower(): r for (owner, name), r in zip(repos, results, strict=True)
@@ -382,7 +380,7 @@ def score_pairs(
         keepalive="2m",
         region=coiled_region,
         environ=environ,
-        name="pwc-unofficial-armm",
+        name="armm-inferred-scoring",
     )(score_on_worker)
 
     start = time.perf_counter()
@@ -471,6 +469,24 @@ def armm_result(
     }
 
 
+def score_armm_texts(texts: list[str]) -> list[tuple[str, float]]:
+    """Run the ARMM's Hugging Face pipeline over prepared input texts; return (label, score)."""
+    import torch
+    from transformers import pipeline
+
+    classifier = pipeline(
+        "text-classification",
+        model=ARMM_HF_MODEL,
+        trust_remote_code=True,
+        device=0 if torch.cuda.is_available() else -1,
+    )
+    results: list[tuple[str, float]] = []
+    for start in tqdm(range(0, len(texts), ARMM_BATCH_SIZE), desc="ARMM batches"):
+        batch = classifier(texts[start : start + ARMM_BATCH_SIZE])
+        results.extend((r["label"], float(r["score"])) for r in batch)
+    return results
+
+
 ###############################################################################
 # Model inputs for one pair
 
@@ -522,52 +538,44 @@ def build_model_inputs(
 # DOIs, links, HTTP sessions and atomic writes
 
 
-def clean_doi(value: Any, strip_doi_scheme: bool = False) -> str | None:
-    """Lowercase a DOI and strip its doi.org URL prefix (and a "doi:" prefix if asked)."""
+def clean_doi(value: Any) -> str | None:
+    """Lowercase a DOI and strip any doi.org URL or "doi:" prefix; None when nothing is left."""
     if not isinstance(value, str):
         return None
-    pattern = r"^https?://(dx\.)?doi\.org/"
-    if strip_doi_scheme:
-        pattern = r"^(https?://(dx\.)?doi\.org/|doi:\s*)"
-    cleaned = re.sub(pattern, "", value.strip().lower())
+    cleaned = re.sub(r"^(https?://(dx\.)?doi\.org/|doi:\s*)", "", value.strip().lower())
     return cleaned or None
 
 
-def parse_github_link(
-    url: str, strip_git_suffix: bool = False
-) -> tuple[str, str | None, str | None]:
+def find_github_urls(text: str | None) -> list[str]:
+    """Return every GitHub or github.io URL in the text, without trailing punctuation."""
+    if not text or "github" not in text.lower():
+        return []
+    urls = (m.group(0).rstrip(TRAILING_PUNCTUATION) for m in GITHUB_URL_PATTERN.finditer(text))
+    return [url for url in urls if url]
+
+
+def parse_github_link(url: str) -> tuple[str, str | None, str | None]:
     """Return (status, owner, name) for a link; owner and name are None unless status is ok."""
     from ...utils import code_host_parsing
 
     url = re.split(r"[?#]", url)[0]
-    owner: str | None = None
-    name: str | None = None
     try:
         parsed = code_host_parsing.parse_code_host_url(url)
     except ValueError:
-        status = "error"
-    else:
-        owner, name = parsed.owner, parsed.name
-        if parsed.host != "github":
-            status = "not_github"
-        elif owner and name:
-            status = "ok"
-        else:
-            status = "owner_only"
-    if status != "ok":
-        return status, None, None
-    if strip_git_suffix and name and name.lower().endswith(".git"):
-        name = name[:-4]
-    return status, owner, name
+        return "error", None, None
+    if parsed.host != "github":
+        return "not_github", None, None
+    if not (parsed.owner and parsed.name):
+        return "owner_only", None, None
+    # Repository names cannot end in ".git", so the suffix is a clone-URL leftover
+    return "ok", parsed.owner, parsed.name.removesuffix(".git")
 
 
-def parse_links(
-    hits: list[dict[str, Any]], strip_git_suffix: bool = False
-) -> list[dict[str, Any]]:
+def parse_links(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Run each hit's URL through the code host parser and record how it went."""
     out: list[dict[str, Any]] = []
     for hit in hits:
-        status, owner, name = parse_github_link(hit["url"], strip_git_suffix)
+        status, owner, name = parse_github_link(hit["url"])
         ok = status == "ok"
         out.append(
             {
@@ -584,17 +592,46 @@ def parse_links(
 _THREAD_LOCAL = threading.local()
 
 
-def thread_session(user_agent: str | None = None) -> requests.Session:
-    """Return this thread's requests session for a user agent, creating it on first use."""
-    if not hasattr(_THREAD_LOCAL, "sessions"):
-        _THREAD_LOCAL.sessions = {}
-    sessions: dict[str | None, requests.Session] = _THREAD_LOCAL.sessions
-    if user_agent not in sessions:
-        session = requests.Session()
-        if user_agent is not None:
-            session.headers["User-Agent"] = user_agent
-        sessions[user_agent] = session
-    return sessions[user_agent]
+def thread_session() -> requests.Session:
+    """Return this thread's requests session, creating it on first use."""
+    if not hasattr(_THREAD_LOCAL, "session"):
+        _THREAD_LOCAL.session = requests.Session()
+        _THREAD_LOCAL.session.headers["User-Agent"] = USER_AGENT
+    return _THREAD_LOCAL.session
+
+
+@backoff.on_exception(backoff.expo, requests.RequestException, max_tries=3)
+def get(url: str, params: dict[str, Any] | None = None) -> requests.Response | None:
+    """GET with retries; return None for a missing or non-public URL (403, 404), else raise."""
+    response = thread_session().get(url, params=params, timeout=HTTP_TIMEOUT_SECONDS)
+    if response.status_code in (403, 404):
+        return None
+    response.raise_for_status()
+    return response
+
+
+class RateLimiter:
+    """Space requests across all threads, and push everyone back after a 429."""
+
+    def __init__(self, per_second: float) -> None:
+        self.interval = 1.0 / per_second
+        self.lock = threading.Lock()
+        self.next_at = 0.0
+        self.n_429 = 0
+
+    def wait(self) -> None:
+        """Block until this thread's request slot."""
+        with self.lock:
+            now = time.monotonic()
+            slot = max(now, self.next_at)
+            self.next_at = slot + self.interval
+        time.sleep(max(0.0, slot - now))
+
+    def pause(self, seconds: float) -> None:
+        """Push every thread's next slot back, after a 429."""
+        with self.lock:
+            self.n_429 += 1
+            self.next_at = max(self.next_at, time.monotonic() + seconds)
 
 
 def write_atomic(path: Path, data: bytes) -> None:

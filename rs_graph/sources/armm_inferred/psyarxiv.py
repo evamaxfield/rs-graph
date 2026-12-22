@@ -1,9 +1,9 @@
-#!/usr/bin/env python
+"""PsyArXiv: GitHub links in the PDF or DOCX preprint files hosted on OSF.
 
-"""GitHub links in PsyArXiv preprints (OSF), found in PDF/DOCX full text and scored by the ARMM.
-
-The harvest, download and parse steps use no rs_graph imports, so this file also runs on its
-own on a remote machine. Parsing, dedup and enrichment import rs_graph helpers lazily.
+Steps: list preprints through the OSF API, download each primary file, find GitHub links by
+heading-based section, group links into (preprint, repository) pairs, drop pairs RS-Graph
+already has, enrich through OpenAlex and GitHub, score with the ARMM, and write Eva's sheet.
+Outputs and run scripts live in research/rs-graph-psyarxiv/.
 """
 
 from __future__ import annotations
@@ -26,6 +26,9 @@ from typing import Any
 import polars as pl
 import requests
 
+from ... import types
+from . import annotation_sheet, utils
+
 ###############################################################################
 
 SOURCE_NAME = "psyarxiv-github"
@@ -39,24 +42,20 @@ LIST_FIELDS = (
 )
 DEFAULT_SEED = 20261222
 DEFAULT_SAMPLE_SIZE = 1000
-DEFAULT_RS_GRAPH_FULL_DIR = "rs-graph-v2-hf-upload/full"
-ARMM_THRESHOLD = 0.9994
-ARMM_BATCH_SIZE = 64
 FETCH_TIMEOUT_SECONDS = 120
 CHUNK_TIMEOUT_SECONDS = 600
 MAX_FILE_BYTES = 80_000_000
 CONTEXT_CHARS = 200
-USER_AGENT = "rs-graph-research-sampler/0.1"
 AVAILABILITY_SECTIONS = ("code_availability", "data_availability", "osf_data_links_field")
 
-PairKey = tuple[str, str]
+PairKey = utils.PairKey
 
+# GitHub links plus OSF links, which mark the preprint's own files
 URL_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9@])(?:https?://)?(?:www\.)?"
-    r"(?:[a-z0-9-]+\.github\.(?:io|com)|github\.com|osf\.io)/[^\s<>\"'\])}\u200b]*",
+    rf"(?<![A-Za-z0-9@])(?:https?://)?(?:www\.)?(?:{utils.GITHUB_HOST}|osf\.io)"
+    rf"/[^{utils.URL_STOP_CHARACTERS}]*",
     re.IGNORECASE,
 )
-TRAILING_PUNCTUATION = ".,;:)]}'\"\u201d\u2019"
 URL_JOIN_PATTERN = re.compile(r"[/_\-]$")
 
 HEADING_PREFIX = re.compile(
@@ -138,24 +137,15 @@ HITS_SCHEMA: dict[str, Any] = {
 ###############################################################################
 # Step 1: metadata harvest from the OSF API
 
-# Local copy: this file loads by path, so it cannot import new_source_utils at the top
-_thread_local = threading.local()
-
-
-def _session() -> requests.Session:
-    if not hasattr(_thread_local, "session"):
-        session = requests.Session()
-        session.headers["User-Agent"] = USER_AGENT
-        _thread_local.session = session
-    return _thread_local.session
-
 
 def _get_with_retry(url: str, params: dict[str, Any] | None = None, tries: int = 6) -> Any:
     delay = 5.0
     last: Exception | None = None
     for _ in range(tries):
         try:
-            response = _session().get(url, params=params, timeout=FETCH_TIMEOUT_SECONDS)
+            response = utils.thread_session().get(
+                url, params=params, timeout=FETCH_TIMEOUT_SECONDS
+            )
         except requests.RequestException as e:
             last = e
         else:
@@ -192,17 +182,8 @@ def _fetch_page(page: int, cache_dir: Path) -> dict[str, Any]:
     response = _get_with_retry(OSF_API, _list_params(page))
     data = response.json() if response is not None else {"data": []}
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(gzip.compress(json.dumps(data).encode()))
-    tmp.replace(path)
+    utils.write_atomic(path, gzip.compress(json.dumps(data).encode()))
     return data
-
-
-# Local copy of new_source_utils.clean_doi, for the same reason as the session above
-def _strip_doi(value: Any) -> str | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    return re.sub(r"^https?://(dx\.)?doi\.org/", "", value.strip().lower()) or None
 
 
 def _record_row(record: dict[str, Any]) -> dict[str, Any]:
@@ -217,8 +198,8 @@ def _record_row(record: dict[str, Any]) -> dict[str, Any]:
         "is_latest_version": attrs.get("is_latest_version"),
         "title": attrs.get("title"),
         "abstract": attrs.get("description"),
-        "published_doi": _strip_doi(attrs.get("doi")),
-        "preprint_doi": _strip_doi(links.get("preprint_doi")),
+        "published_doi": utils.clean_doi(attrs.get("doi")),
+        "preprint_doi": utils.clean_doi(links.get("preprint_doi")),
         "date_published": attrs.get("date_published"),
         "date_withdrawn": attrs.get("date_withdrawn"),
         "reviews_state": attrs.get("reviews_state"),
@@ -295,45 +276,25 @@ def _file_type(data: bytes) -> str:
     return "other"
 
 
-class _PoliteLimiter:
-    """One request per interval across all threads; a 429 pauses everyone."""
-
-    def __init__(self, interval: float, pause: float) -> None:
-        self.interval = interval
-        self.pause = pause
-        self.next_time = 0.0
-        self.lock = threading.Lock()
-
-    def wait_turn(self) -> None:
-        with self.lock:
-            now = time.monotonic()
-            slot = max(now, self.next_time)
-            self.next_time = slot + self.interval
-        time.sleep(max(0.0, slot - time.monotonic()))
-
-    def throttled(self) -> None:
-        with self.lock:
-            self.next_time = max(self.next_time, time.monotonic() + self.pause)
-
-
 # osf.io/download answered 429 after ~100 requests a minute on 2026-12-22, so stay under that
-DOWNLOAD_LIMITER = _PoliteLimiter(interval=0.75, pause=90.0)
+DOWNLOAD_LIMITER = utils.RateLimiter(per_second=1 / 0.75)
+DOWNLOAD_PAUSE_AFTER_429_SECONDS = 90.0
 
 
 def download_file(file_id: str, tries: int = 8) -> bytes | None:
     """Download an OSF file through its public download URL, within OSF's rate limit."""
     response: requests.Response | None = None
     for _ in range(tries):
-        DOWNLOAD_LIMITER.wait_turn()
+        DOWNLOAD_LIMITER.wait()
         try:
-            response = _session().get(
+            response = utils.thread_session().get(
                 OSF_DOWNLOAD.format(file_id=file_id), timeout=FETCH_TIMEOUT_SECONDS
             )
         except requests.RequestException:
             time.sleep(10)
             continue
         if response.status_code == 429:
-            DOWNLOAD_LIMITER.throttled()
+            DOWNLOAD_LIMITER.pause(DOWNLOAD_PAUSE_AFTER_429_SECONDS)
             continue
         if response.status_code in (404, 410):
             return None
@@ -549,7 +510,7 @@ def _host(url: str) -> str:
 
 
 def _clean_url(url: str) -> str:
-    return url.strip().rstrip(TRAILING_PUNCTUATION)
+    return url.strip().rstrip(utils.TRAILING_PUNCTUATION)
 
 
 def extract_links(lines: list[Line], links: list[Link]) -> list[dict[str, str]]:
@@ -674,9 +635,9 @@ def scan_one(
 
     if article["fetch_ok"] or article["error"] == "not_found":
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_bytes(gzip.compress(json.dumps({"article": article, "hits": hits}).encode()))
-        tmp.replace(path)
+        utils.write_atomic(
+            path, gzip.compress(json.dumps({"article": article, "hits": hits}).encode())
+        )
     return article, hits
 
 
@@ -744,92 +705,8 @@ def scan(
 
 def parse_hits(hits: pl.DataFrame) -> pl.DataFrame:
     """Parse GitHub hits to owner/repo with rs_graph's code host parser."""
-    from ...utils import code_host_parsing
-
-    rows: list[dict[str, Any]] = []
-    for hit in hits.filter(pl.col("host") == "github").to_dicts():
-        url = re.split(r"[?#]", hit["url"])[0]
-        owner: str | None = None
-        name: str | None = None
-        try:
-            parsed = code_host_parsing.parse_code_host_url(url)
-        except ValueError:
-            status = "error"
-        else:
-            owner, name = parsed.owner, parsed.name
-            if parsed.host != "github":
-                status = "not_github"
-            elif owner and name:
-                status = "ok"
-            else:
-                status = "owner_only"
-        ok = status == "ok"
-        rows.append(
-            {
-                **hit,
-                "parse_status": status,
-                "repo_owner": owner if ok else None,
-                "repo_name": name if ok else None,
-                "repo_identifier": f"{owner}/{name}".lower() if ok else None,
-            }
-        )
-    return pl.DataFrame(rows, infer_schema_length=None)
-
-
-def drop_existing(pairs: pl.DataFrame, rs_graph_full_dir: str) -> pl.DataFrame:
-    """Drop pairs already in RS-Graph under the preprint DOI or the published DOI."""
-    full = Path(rs_graph_full_dir)
-    documents = pl.read_parquet(full / "document.parquet", columns=["id", "doi"])
-    repositories = pl.read_parquet(full / "repository.parquet", columns=["id", "owner", "name"])
-    links = pl.read_parquet(
-        full / "document_repository_link.parquet", columns=["document_id", "repository_id"]
-    )
-    existing = (
-        links.join(
-            documents.select(
-                pl.col("id").alias("document_id"), pl.col("doi").str.to_lowercase()
-            ),
-            on="document_id",
-        )
-        .join(
-            repositories.select(
-                pl.col("id").alias("repository_id"),
-                (pl.col("owner") + "/" + pl.col("name")).str.to_lowercase().alias("repo_id"),
-            ),
-            on="repository_id",
-        )
-        .select((pl.col("doi") + " " + pl.col("repo_id")).alias("key"))["key"]
-    )
-    existing_set = set(existing.to_list())
-    doc_dois = set(documents["doi"].str.to_lowercase().drop_nulls().to_list())
-    repo_ids = set(
-        repositories.select((pl.col("owner") + "/" + pl.col("name")).str.to_lowercase())
-        .to_series()
-        .to_list()
-    )
-
-    def _in_existing(row: dict[str, Any]) -> bool:
-        return any(
-            f"{doi} {row['repo_identifier']}" in existing_set
-            for doi in _doi_variants(row["preprint_doi"], row["published_doi"])
-        )
-
-    flags = [_in_existing(r) for r in pairs.to_dicts()]
-    kept = pairs.with_columns(pl.Series("already_in_rs_graph", flags)).filter(
-        ~pl.col("already_in_rs_graph")
-    )
-    print(f"RS-Graph existing pairs: {len(existing_set)}; dropped {len(pairs) - len(kept)}")
-    return kept.with_columns(
-        pl.struct("preprint_doi", "published_doi")
-        .map_elements(
-            lambda s: any(
-                d in doc_dois for d in _doi_variants(s["preprint_doi"], s["published_doi"])
-            ),
-            return_dtype=pl.Boolean,
-        )
-        .alias("paper_in_rs_graph"),
-        pl.col("repo_identifier").is_in(list(repo_ids)).alias("repo_in_rs_graph"),
-    )
+    github_hits = hits.filter(pl.col("host") == "github").to_dicts()
+    return pl.DataFrame(utils.parse_links(github_hits), infer_schema_length=None)
 
 
 def _doi_variants(preprint_doi: str | None, published_doi: str | None) -> list[str]:
@@ -847,7 +724,6 @@ def build_pairs(
     parsed: pl.DataFrame,
     sample_size: int = DEFAULT_SAMPLE_SIZE,
     seed: int = DEFAULT_SEED,
-    rs_graph_full_dir: str = DEFAULT_RS_GRAPH_FULL_DIR,
 ) -> tuple[pl.DataFrame, dict[str, int]]:
     """Sample preprints with a parsed GitHub repo and form one row per (preprint, repo)."""
     ok = parsed.filter(pl.col("parse_status") == "ok")
@@ -878,7 +754,13 @@ def build_pairs(
         )
         .with_columns(("https://github.com/" + pl.col("repo_identifier")).alias("repo_url"))
     )
-    kept = drop_existing(pairs, rs_graph_full_dir)
+    # Match RS-Graph on the preprint DOI (with and without _vN) and on the published DOI
+    kept = utils.drop_pairs_already_in_rs_graph(
+        pairs.with_columns(
+            pl.col("preprint_doi").str.replace(r"_v\d+$", "").alias("unversioned_preprint_doi")
+        ),
+        ("preprint_doi", "unversioned_preprint_doi", "published_doi"),
+    )
     stats = {
         "eligible_articles": len(eligible),
         "sampled_articles": len(sampled),
@@ -899,16 +781,16 @@ def enrich(
     cache_dir: Path,
 ) -> tuple[pl.DataFrame, dict[PairKey, Any]]:
     """Fetch OpenAlex (preprint DOI, then published DOI) and GitHub data; build ARMM inputs."""
-    from ... import types
-    from . import utils as nsu
-
     rows = pairs.to_dicts()
     dois = sorted(
         {d for r in rows for d in _doi_variants(r["preprint_doi"], r["published_doi"])}
     )
-    articles = nsu.fetch_articles(dois, open_alex_tokens_file, cache_dir)
-    repos = nsu.fetch_repos(
-        sorted({(r["repo_owner"], r["repo_name"]) for r in rows}), github_tokens_file, cache_dir
+    articles = utils.fetch_articles(dois, open_alex_tokens_file, cache_dir, SOURCE_NAME)
+    repos = utils.fetch_repos(
+        sorted({(r["repo_owner"], r["repo_name"]) for r in rows}),
+        github_tokens_file,
+        cache_dir,
+        SOURCE_NAME,
     )
 
     armm_inputs: dict[PairKey, Any] = {}
@@ -928,14 +810,12 @@ def enrich(
         elif isinstance(repo_result, types.ErrorResult):
             record["error_step"] = repo_result.step
         else:
-            # Kept local: the error is stored as a truncated message in error_step
-            try:
-                armm_inputs[key] = nsu.build_armm_input(article_result, repo_result)
-                fields = nsu.enriched_fields({"arxiv_id": ""}, article_result, repo_result)
-                fields.pop("readme_mentions_arxiv_id", None)
-                record.update(fields)
-            except Exception as e:
-                record["error_step"] = f"build-model-inputs: {e}"[:200]
+            built = utils.build_model_inputs(key, article_result, repo_result, SOURCE_NAME)
+            if isinstance(built, types.ErrorResult):
+                record["error_step"] = built.step
+            else:
+                armm_inputs[key] = built.armm
+                record.update(built.fields)
         record["enrichment_ok"] = key in armm_inputs
         out.append(record)
     enriched = pl.DataFrame(out, infer_schema_length=None)
@@ -947,44 +827,26 @@ def enrich(
 # Step 5: ARMM strings on the Mac, scoring on EC2 from a Hugging Face cache (offline)
 
 
-ARMM_HF_MODEL = "evamxb/binary-article-repo-em-clf-optimized"
-
-
 def armm_input_texts(armm_inputs: dict[PairKey, Any]) -> list[dict[str, str]]:
     """On the Mac: format each pair's ARMM input string exactly as sci_soft_models does."""
-    from rs_graph.sources.armm_inferred import utils as nsu
-
     return [
-        {"preprint_id": key[0], "repo_identifier": key[1], "text": nsu.armm_input_text(pair)}
+        {"preprint_id": key[0], "repo_identifier": key[1], "text": utils.armm_input_text(pair)}
         for key, pair in armm_inputs.items()
     ]
 
 
 def score_armm_texts(texts: list[dict[str, str]]) -> list[dict[str, Any]]:
-    """On EC2: run the ARMM pipeline offline over prepared strings; label and score each."""
-    transformers = importlib.import_module("transformers")
-    torch = importlib.import_module("torch")
-
-    clf = transformers.pipeline(
-        "text-classification",
-        model=ARMM_HF_MODEL,
-        trust_remote_code=True,
-        device=0 if torch.cuda.is_available() else -1,
-    )
-    out: list[dict[str, Any]] = []
-    for start in range(0, len(texts), ARMM_BATCH_SIZE):
-        batch = texts[start : start + ARMM_BATCH_SIZE]
-        for item, result in zip(batch, clf([t["text"] for t in batch]), strict=True):
-            out.append(
-                {
-                    "preprint_id": item["preprint_id"],
-                    "repo_identifier": item["repo_identifier"],
-                    "label": result["label"],
-                    "score": float(result["score"]),
-                }
-            )
-        print(f"  ARMM scored {len(out)}/{len(texts)}", flush=True)
-    return out
+    """On EC2: run the ARMM pipeline over prepared strings; return a label and score each."""
+    results = utils.score_armm_texts([t["text"] for t in texts])
+    return [
+        {
+            "preprint_id": item["preprint_id"],
+            "repo_identifier": item["repo_identifier"],
+            "label": label,
+            "score": score,
+        }
+        for item, (label, score) in zip(texts, results, strict=True)
+    ]
 
 
 def scores_by_key(results: list[dict[str, Any]]) -> dict[PairKey, dict[str, Any]]:
@@ -994,7 +856,7 @@ def scores_by_key(results: list[dict[str, Any]]) -> dict[PairKey, dict[str, Any]
             "label": r["label"],
             "confidence": r["score"] if r["label"] == "match" else None,
             "no_match_score": r["score"] if r["label"] != "match" else None,
-            "model_version": ARMM_HF_MODEL,
+            "model_version": utils.ARMM_HF_MODEL,
         }
         for r in results
     }
@@ -1012,7 +874,7 @@ def add_scores(enriched: pl.DataFrame, scores: dict[PairKey, dict[str, Any]]) ->
                 "armm_label": score["label"] if score else None,
                 "armm_confidence": confidence,
                 "armm_model_version": score.get("model_version") if score else None,
-                "pass_09994": confidence is not None and confidence >= ARMM_THRESHOLD,
+                "pass_09994": confidence is not None and confidence >= utils.ARMM_THRESHOLD,
             }
         )
     return pl.DataFrame(rows, infer_schema_length=None)
@@ -1031,111 +893,26 @@ def with_primary_doi(pairs: pl.DataFrame) -> pl.DataFrame:
 
 
 ###############################################################################
-# Step 6 (local): annotation sheets for Eva
-
-# Body sections of the PDF and DOCX heading classifier, for sheet 3
-BODY_SECTIONS = ("abstract", "footnote", "introduction", "methods", "results_discussion")
+# Step 6 (local): the annotation sheet
 
 
-def _sheet_row(row: dict[str, Any], pair_id: str) -> dict[str, Any]:
-    primary = row["primary_doi"]
-    published = row.get("publication_date")
-    contexts = [c.replace("\n", " ") for c in (row.get("contexts") or [])]
-    return {
-        "pair_id": pair_id,
-        "doi": primary,
-        "alternate_doi": row.get("alternate_doi") or "",
-        "doi_url": f"https://doi.org/{primary}" if primary else "",
-        "article_url": f"https://osf.io/preprints/{PROVIDER}/{row['preprint_id']}",
-        "title": row.get("title") or row.get("openalex_title") or "",
-        "year": str(published)[:4] if published else "",
-        "repo_url": row["repo_url"],
-        "original_link_url": row["url"],
-        "link_sections": "; ".join(row.get("sections") or []),
-        "link_context": " | ".join(c[:300] for c in contexts[:2]),
-        "label": "",
-        "notes": "",
-    }
-
-
-def make_annotation_sheets(
-    scored_pairs_path: str | Path,
-    review_dir: str | Path,
-    seed: int = DEFAULT_SEED,
-    hits: pl.DataFrame | None = None,
-) -> dict[str, dict[str, int]]:
-    """Write Eva's three blind 40-row sheets (labels: own code / used or cited / unclear).
-
-    Sheet 1: random pairs >= 0.9994, any section, github.com and github.io links.
-    Sheet 2: pairs with an availability-group link (code/data availability statement or the
-    OSF data-links field), 20 at 0.999-0.9994 and 20 at 0.99-0.999. A short band is taken
-    whole and not filled from other bands.
-    Sheet 3: the same two bands for body-section links outside availability; `hits` (the
-    per-link table) supplies their URLs and contexts.
-    """
-    from rs_graph.sources.armm_inferred import annotation_sheet as annotation_sheets
-
-    review_dir = Path(review_dir)
-    scored = with_primary_doi(pl.read_parquet(scored_pairs_path)).filter(
+def make_annotation_sheet(
+    scored_path: str = "../rs-graph-psyarxiv/outputs/psyarxiv-github-pairs-scored.parquet",
+    hits_path: str = "../rs-graph-psyarxiv/outputs/psyarxiv-github-hits-parsed.parquet",
+    review_dir: str = "../rs-graph-psyarxiv/review",
+) -> pl.DataFrame:
+    """Write Eva's link-location sheet for matched pairs; return taken and pool counts."""
+    pairs = with_primary_doi(pl.read_parquet(scored_path)).filter(
         pl.col("enrichment_ok") & (pl.col("armm_label") == "match")
     )
-    sort_by = ("preprint_id", "repo_identifier")
-    specs = {
-        "sheet1-general": annotation_sheets.SheetSpec(
-            stem="sheet1-general-40",
-            bands=(annotation_sheets.Band("0.9994-1.0", ARMM_THRESHOLD, 1.01, 40),),
-            pool=None,
-            sort_by=sort_by,
-            shuffle_draw=True,
-            mix=True,
-        ),
-        "sheet2-availability": annotation_sheets.SheetSpec(
-            stem="sheet2-availability-40",
-            bands=annotation_sheets.NEAR_MISS_BANDS,
-            pool=annotation_sheets.AVAILABILITY_POOL,
-            sort_by=sort_by,
-            shuffle_draw=True,
-            mix=True,
-        ),
-        "sheet3-body": annotation_sheets.SheetSpec(
-            stem="sheet3-body-40",
-            bands=annotation_sheets.NEAR_MISS_BANDS,
-            pool=annotation_sheets.body_link_pool(BODY_SECTIONS),
-            sort_by=sort_by,
-            shuffle_draw=True,
-            mix=True,
-        ),
-    }
-    counts: dict[str, dict[str, int]] = {}
-    for sheet, spec in specs.items():
-        drawn, drawn_counts = annotation_sheets.draw_sheet(scored, spec, seed)
-        counts[sheet] = {band.label: drawn_counts[band.label] for band in spec.bands}
-        if sheet == "sheet3-body":
-            counts[sheet].update(
-                {f"{b.label}_pool": drawn_counts[f"{b.label}_pool"] for b in spec.bands}
-            )
-            drawn = annotation_sheets.attach_body_hits(
-                drawn, hits, ("preprint_id",), BODY_SECTIONS
-            )
-        rows = drawn.to_dicts()
-        prefix = {"sheet1-general": "g", "sheet2-availability": "a", "sheet3-body": "b"}[sheet]
-        sheet_rows, key_rows = [], []
-        for i, row in enumerate(rows, start=1):
-            pair_id = f"{PROVIDER}-{prefix}{i:03d}"
-            sheet_rows.append(_sheet_row(row, pair_id))
-            key_rows.append(
-                {
-                    "pair_id": pair_id,
-                    "preprint_id": row["preprint_id"],
-                    "repo_identifier": row["repo_identifier"],
-                    "confidence": row["armm_confidence"],
-                    "band": row["band"],
-                }
-            )
-        annotation_sheets.write_sheet(
-            pl.DataFrame(sheet_rows), pl.DataFrame(key_rows), review_dir, PROVIDER, spec.stem
-        )
-    return counts
+    pairs = pairs.with_columns(
+        pl.col("preprint_id").alias("article_id"),
+        (f"https://osf.io/preprints/{PROVIDER}/" + pl.col("preprint_id")).alias("article_url"),
+    )
+    hits = pl.read_parquet(hits_path).rename({"preprint_id": "article_id"})
+    return annotation_sheet.write_annotation_sheet(
+        pairs, hits, PROVIDER, Path(review_dir), AVAILABILITY_SECTIONS
+    )
 
 
 ###############################################################################
@@ -1146,8 +923,6 @@ def get_dataset(
     **kwargs: Any,
 ) -> Any:
     """Return the scored sample's pairs at ARMM confidence >= 0.9994 (sample only)."""
-    from ... import types
-
     scored = with_primary_doi(pl.read_parquet(scored_pairs_path))
     pairs = [
         types.BasicRepositoryDocumentPair(

@@ -1,8 +1,10 @@
-#!/usr/bin/env python
+"""Europe PMC: GitHub links in full-text preprint XML from the REST API.
 
-"""GitHub links in Europe PMC full-text preprint XML (REST API), scored with the ARMM.
-
-PMCID articles are the pmc bucket; this covers preprints only Europe PMC holds (SRC:PPR).
+PMCID articles are the pmc source; this covers preprints only Europe PMC holds (SRC:PPR).
+Steps: list the full-text preprints, scan them for GitHub links by section, group links into
+(DOI, repository) pairs, drop pairs RS-Graph already has, enrich through OpenAlex and GitHub,
+score with the ARMM, and write Eva's annotation sheet.
+Outputs and run scripts live in research/rs-graph-europepmc/.
 """
 
 from __future__ import annotations
@@ -11,36 +13,30 @@ import gzip
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import backoff
 import polars as pl
 import requests
-from sci_soft_models import binary_article_repo_em
 from tqdm import tqdm
 
 from ... import types
-from . import annotation_sheet as annotation_sheets
-from . import pmc
-from . import utils as nsu
+from . import annotation_sheet, jats, utils
+
+if TYPE_CHECKING:
+    from sci_soft_models import binary_article_repo_em
 
 ###############################################################################
 
 SOURCE_NAME = "europepmc-github"
 DEFAULT_SAMPLE_SIZE = 1000
 DEFAULT_SEED = 20261222
-DEFAULT_RS_GRAPH_FULL_DIR = nsu.DEFAULT_RS_GRAPH_FULL_DIR
-ARMM_THRESHOLD = nsu.ARMM_THRESHOLD
-ARMM_BATCH_SIZE = nsu.ARMM_BATCH_SIZE
 REST_BASE_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 PREPRINT_QUERY = "SRC:PPR AND HAS_FT:Y"
 GITHUB_QUERY = f"{PREPRINT_QUERY} AND github*"
 SEARCH_PAGE_SIZE = 1000
 FETCH_WORKERS = 16
-FETCH_TIMEOUT_SECONDS = 60
-USER_AGENT = "rs-graph-research-sample/0.1"
 
-PairKey = nsu.PairKey
+PairKey = utils.PairKey
 
 PREPRINTS_SCHEMA: dict[str, Any] = {
     "ppr_id": pl.String,
@@ -62,38 +58,14 @@ ARTICLES_SCHEMA: dict[str, Any] = {
     "xml_bytes": pl.Int64,
     "fetch_ok": pl.Boolean,
 }
-HITS_SCHEMA: dict[str, Any] = {
-    "ppr_id": pl.String,
-    "doi": pl.String,
-    "url": pl.String,
-    "section": pl.String,
-    "element_tag": pl.String,
-    "context": pl.String,
-    "parse_status": pl.String,
-    "repo_owner": pl.String,
-    "repo_name": pl.String,
-    "repo_identifier": pl.String,
-}
+HITS_SCHEMA: dict[str, Any] = {"ppr_id": pl.String, **jats.HITS_SCHEMA}
 
 ###############################################################################
 # Step 1: list every full-text preprint
 
 
-def _session() -> requests.Session:
-    return nsu.thread_session(USER_AGENT)
-
-
-@backoff.on_exception(backoff.expo, requests.RequestException, max_tries=3)
-def _get(url: str, params: dict[str, Any] | None = None) -> requests.Response | None:
-    response = _session().get(url, params=params, timeout=FETCH_TIMEOUT_SECONDS)
-    if response.status_code == 404:
-        return None
-    response.raise_for_status()
-    return response
-
-
 def _search(query: str, cursor: str, result_type: str = "core") -> dict[str, Any]:
-    response = _get(
+    response = utils.get(
         f"{REST_BASE_URL}/search",
         {
             "query": query,
@@ -129,7 +101,7 @@ def list_fulltext_preprints(cache_path: Path) -> pl.DataFrame:
                 rows.append(
                     {
                         "ppr_id": res.get("id"),
-                        "doi": pmc._clean_doi(res.get("doi")),
+                        "doi": utils.clean_doi(res.get("doi")),
                         "publisher": (res.get("bookOrReportDetails") or {}).get("publisher"),
                         "pub_year": res.get("pubYear"),
                         "license": res.get("license"),
@@ -163,19 +135,20 @@ def fetch_fulltext_xml(ppr_id: str, cache_dir: Path) -> bytes | None:
         return gzip.decompress(xml_path.read_bytes())
     if missing_path.exists():
         return None
-    response = _get(f"{REST_BASE_URL}/{ppr_id}/fullTextXML")
+    response = utils.get(f"{REST_BASE_URL}/{ppr_id}/fullTextXML")
     if response is None or not response.content.strip():
         missing_path.touch()
         return None
-    nsu.write_atomic(xml_path, gzip.compress(response.content))
+    utils.write_atomic(xml_path, gzip.compress(response.content))
     return response.content
 
 
 ###############################################################################
-# Step 3: scan for GitHub links (extraction and sections from pmc)
+# Step 3: scan for GitHub links
 
 
-def _scan_one(row: dict[str, Any], cache_dir: Path) -> tuple[dict[str, Any], list[dict]]:
+def _scan_preprint(row: dict[str, Any], cache_dir: Path) -> tuple[dict[str, Any], list[dict]]:
+    """Return one preprint's summary row and its GitHub link hits."""
     ppr_id = row["ppr_id"]
     try:
         xml = fetch_fulltext_xml(ppr_id, cache_dir)
@@ -195,14 +168,14 @@ def _scan_one(row: dict[str, Any], cache_dir: Path) -> tuple[dict[str, Any], lis
     if xml is None or (b"github" not in xml.lower() and article["doi"]):
         return article, []
 
-    root = pmc._parse_xml(xml)
+    root = jats.parse_xml(xml)
     if root is None:
         return article, []
     if not article["doi"]:
-        article["doi"] = pmc._clean_doi(pmc._xml_doi_and_year(root)[0])
+        article["doi"] = utils.clean_doi(jats.doi_and_year(root)[0])
     hits = [
         {"ppr_id": ppr_id, "doi": article["doi"], **parsed}
-        for parsed in pmc.parse_links(pmc._extract_from_root(root))
+        for parsed in utils.parse_links(jats.extract_github_links(root))
     ]
     article["n_github_hits"] = len(hits)
     article["n_parsed_repos"] = len(
@@ -270,7 +243,7 @@ def scan(
     with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as executor:
         results = list(
             tqdm(
-                executor.map(lambda r: _scan_one(r, cache_dir), rows),
+                executor.map(lambda r: _scan_preprint(r, cache_dir), rows),
                 total=len(rows),
                 desc="Scanning Europe PMC preprints",
             )
@@ -311,7 +284,7 @@ def build_pairs(articles_df: pl.DataFrame, hits_df: pl.DataFrame) -> pl.DataFram
             pl.len().alias("n_mentions"),
             pl.col("context").alias("contexts"),
             pl.col("section")
-            .is_in(list(pmc.AVAILABILITY_SECTIONS))
+            .is_in(list(jats.AVAILABILITY_SECTIONS))
             .any()
             .alias("in_availability_statement"),
         )
@@ -324,7 +297,6 @@ def sample_articles(
     hits_df: pl.DataFrame,
     sample_size: int = DEFAULT_SAMPLE_SIZE,
     seed: int = DEFAULT_SEED,
-    rs_graph_full_dir: str | None = None,
 ) -> tuple[pl.DataFrame, dict[str, int]]:
     """Sample articles with a parsed repo and return one row per new (doi, repo) pair."""
     ok_ids = hits_df.filter(pl.col("parse_status") == "ok")["ppr_id"].unique()
@@ -337,9 +309,7 @@ def sample_articles(
 
     pairs = build_pairs(sampled, hits_df)
     print(f"Candidate (doi, repo) pairs: {len(pairs)}")
-    kept = nsu.drop_existing_rs_graph_pairs(
-        pairs, rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR
-    )
+    kept = utils.drop_pairs_already_in_rs_graph(pairs)
     stats = {
         "eligible_articles": len(eligible),
         "sampled_articles": len(sampled),
@@ -358,7 +328,7 @@ def published_versions(version_ids: list[str]) -> pl.DataFrame:
         query = " OR ".join(
             f"(SRC:{v.split(':')[0]} AND EXT_ID:{v.split(':')[1]})" for v in batch
         )
-        response = _get(
+        response = utils.get(
             f"{REST_BASE_URL}/search",
             {"query": query, "format": "json", "pageSize": 1000, "resultType": "lite"},
         )
@@ -369,7 +339,7 @@ def published_versions(version_ids: list[str]) -> pl.DataFrame:
             rows.append(
                 {
                     "published_version_id": f"{res.get('source')}:{res.get('id')}",
-                    "published_doi": pmc._clean_doi(res.get("doi")),
+                    "published_doi": utils.clean_doi(res.get("doi")),
                     "published_pmcid": res.get("pmcid"),
                 }
             )
@@ -412,8 +382,8 @@ def score_armm(
     model = binary_article_repo_em.load_binary_article_repository_em_model(
         model_choice="optimized", cache_dir=hf_cache_dir
     )
-    matched = nsu.match_armm_batches(armm_inputs, model, progress=True)
-    return nsu.armm_results_for_keys(list(armm_inputs.keys()), matched)
+    matched = utils.match_armm_batches(armm_inputs, model, progress=True)
+    return utils.armm_results_for_keys(list(armm_inputs.keys()), matched)
 
 
 def enrich_pairs(
@@ -429,13 +399,14 @@ def enrich_pairs(
 ]:
     """Fetch OpenAlex and GitHub data and build ARMM inputs for every pair."""
     pair_rows = pairs.to_dicts()
-    articles = nsu.fetch_articles(
-        sorted({row["doi"] for row in pair_rows}), open_alex_tokens_file, cache_dir
+    articles = utils.fetch_articles(
+        sorted({row["doi"] for row in pair_rows}), open_alex_tokens_file, cache_dir, SOURCE_NAME
     )
-    repos = nsu.fetch_repos(
+    repos = utils.fetch_repos(
         sorted({(row["repo_owner"], row["repo_name"]) for row in pair_rows}),
         github_tokens_file,
         cache_dir,
+        SOURCE_NAME,
     )
     errors: dict[PairKey, types.ErrorResult] = {}
     armm_inputs: dict[PairKey, binary_article_repo_em.InferenceReadyArticleRepositoryPair] = {}
@@ -449,7 +420,7 @@ def enrich_pairs(
         elif isinstance(repo_result, types.ErrorResult):
             errors[key] = repo_result
         else:
-            built = nsu.build_model_inputs(key, article_result, repo_result, SOURCE_NAME)
+            built = utils.build_model_inputs(key, article_result, repo_result, SOURCE_NAME)
             if isinstance(built, types.ErrorResult):
                 errors[key] = built
             else:
@@ -482,7 +453,7 @@ def assemble(
                 "armm_confidence": confidence,
                 "armm_model_name": armm["model_name"] if armm else None,
                 "armm_model_version": armm["model_version"] if armm else None,
-                "pass_09994": confidence is not None and confidence >= ARMM_THRESHOLD,
+                "pass_09994": confidence is not None and confidence >= utils.ARMM_THRESHOLD,
             }
         )
     return pl.DataFrame(rows, infer_schema_length=None)
@@ -498,7 +469,6 @@ def get_dataset(
     seed: int = DEFAULT_SEED,
     github_tokens_file: str = ".github-tokens.yml",
     open_alex_tokens_file: str = ".open-alex-tokens.yml",
-    rs_graph_full_dir: str | None = None,
     cache_dir: str | None = None,
     hf_cache_dir: str | None = None,
     **kwargs: Any,
@@ -507,16 +477,14 @@ def get_dataset(
     cache_path = Path(cache_dir) if cache_dir else Path("cache")
     preprints = list_fulltext_preprints(Path(preprints_cache_path))
     articles_df, hits_df = scan(preprints, cache_path, scan_size, seed)
-    pairs, _ = sample_articles(articles_df, hits_df, sample_size, seed, rs_graph_full_dir)
+    pairs, _ = sample_articles(articles_df, hits_df, sample_size, seed)
     pair_rows, armm_inputs, enriched, errors = enrich_pairs(
         pairs, github_tokens_file, open_alex_tokens_file, cache_path
     )
     scores = score_armm(armm_inputs, hf_cache_dir) if armm_inputs else {}
     scored = add_primary_doi(assemble(pair_rows, enriched, errors, scores), preprints)
-    scored = nsu.drop_existing_rs_graph_pairs(
-        scored.with_columns(pl.col("primary_doi").alias("doi")),
-        rs_graph_full_dir or DEFAULT_RS_GRAPH_FULL_DIR,
-    )
+    # Dedup again on the published DOI, which is only known now
+    scored = utils.drop_pairs_already_in_rs_graph(scored, ("doi", "published_doi"))
 
     successes = [
         types.BasicRepositoryDocumentPair(
@@ -534,10 +502,11 @@ def get_dataset(
             },
         )
         for row in scored.filter(
-            (pl.col("armm_label") == "match") & (pl.col("armm_confidence") >= ARMM_THRESHOLD)
+            (pl.col("armm_label") == "match")
+            & (pl.col("armm_confidence") >= utils.ARMM_THRESHOLD)
         ).to_dicts()
     ]
-    print(f"Total matched at >= {ARMM_THRESHOLD}: {len(successes)}")
+    print(f"Total matched at >= {utils.ARMM_THRESHOLD}: {len(successes)}")
     return types.SuccessAndErroredResultsLists(
         successful_results=successes,
         errored_results=list(errors.values()),
@@ -545,107 +514,30 @@ def get_dataset(
 
 
 ###############################################################################
-# Annotation sheets for Eva (blind: no confidence column; the key file holds it)
-
-SHEET_COLUMNS = annotation_sheets.SHEET_COLUMNS
-SHEET_ROWS = annotation_sheets.SHEET_SIZE
+# Step 6: the annotation sheet
 
 
-def _sheet_rows(df: pl.DataFrame, prefix: str) -> pl.DataFrame:
-    return df.with_columns(
-        pl.format(
-            "{}-{}", pl.lit(prefix), pl.int_range(1, pl.len() + 1).cast(pl.String).str.zfill(3)
-        ).alias("pair_id"),
-        ("https://doi.org/" + pl.col("primary_doi")).alias("doi_url"),
-        ("https://europepmc.org/article/PPR/" + pl.col("ppr_id")).alias("article_url"),
-        pl.col("openalex_title").alias("title"),
-        pl.col("publication_date").dt.year().alias("year"),
-        pl.col("url").alias("original_link_url"),
-        pl.col("sections").list.join("; ").alias("link_sections"),
-        pl.col("contexts").list.join(" | ").str.slice(0, 600).alias("link_context"),
-        pl.lit("").alias("label"),
-        pl.lit("").alias("notes"),
-    )
-
-
-def make_annotation_sheets(
-    scored: pl.DataFrame,
-    preprints: pl.DataFrame,
-    out_dir: str | Path,
-    seed: int = DEFAULT_SEED,
-    hits: pl.DataFrame | None = None,
-) -> dict[str, int]:
-    """Write Eva's three 40-row blind sheets and their key files from already-scored pairs.
-
-    Sheet 1: 40 random pairs at >= 0.9994, any section, github.com and github.io links.
-    Sheet 2: availability-statement pairs, 20 at 0.999-0.9994 and 20 at 0.99-0.999; a short
-    band is taken whole, never filled from another band. Labels: own code / used or cited /
-    unclear.
-    Sheet 3: the same two bands for body-section links outside availability statements;
-    `hits` (the per-link table) supplies their URLs and contexts.
-    """
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    conf = pl.col("armm_confidence")
-    pool = (
-        add_primary_doi(scored, preprints)
-        .filter((pl.col("armm_label") == "match") & conf.is_not_null())
-        .filter(~pl.col("published_pair_in_rs_graph").fill_null(False))
-        .sort("doi", "repo_identifier")
-    )
-
-    sheet1_spec = annotation_sheets.SheetSpec(
-        stem="sheet1-general-40",
-        bands=(annotation_sheets.GENERAL_BAND,),
-        pool=None,
-        sort_by=None,
-        shuffle_draw=True,
-        mix=False,
-    )
-    sheet2_spec = annotation_sheets.SheetSpec(
-        stem="sheet2-availability-40",
-        bands=annotation_sheets.NEAR_MISS_BANDS,
-        pool=annotation_sheets.AVAILABILITY_POOL,
-        sort_by=None,
-        shuffle_draw=False,
-        mix=True,
-    )
-    sheet3_spec = annotation_sheets.SheetSpec(
-        stem="sheet3-body-40",
-        bands=annotation_sheets.NEAR_MISS_BANDS,
-        pool=annotation_sheets.body_link_pool(annotation_sheets.JATS_BODY_SECTIONS),
-        sort_by=None,
-        shuffle_draw=False,
-        mix=True,
-    )
-    sheet1, sheet1_counts = annotation_sheets.draw_sheet(pool, sheet1_spec, seed)
-    sheet2, sheet2_counts = annotation_sheets.draw_sheet(pool, sheet2_spec, seed)
-    sheet3, sheet3_counts = annotation_sheets.draw_sheet(pool, sheet3_spec, seed)
-    sheet3 = annotation_sheets.attach_body_hits(
-        sheet3, hits, ("ppr_id",), annotation_sheets.JATS_BODY_SECTIONS
-    )
-    counts = {
-        "sheet1_>=0.9994": sheet1_counts[">=0.9994"],
-        "sheet1_pool": sheet1_counts[">=0.9994_pool"],
-    }
-    for number, drawn_counts in ((2, sheet2_counts), (3, sheet3_counts)):
-        for band in sheet2_spec.bands:
-            counts[f"sheet{number}_{band.label}"] = drawn_counts[band.label]
-            counts[f"sheet{number}_{band.label}_pool"] = drawn_counts[f"{band.label}_pool"]
-
-    name = SOURCE_NAME.removesuffix("-github")
-    for spec, frame, prefix in [
-        (sheet1_spec, sheet1, f"{name}-g"),
-        (sheet2_spec, sheet2, f"{name}-a"),
-        (sheet3_spec, sheet3, f"{name}-b"),
-    ]:
-        rows = _sheet_rows(frame, prefix)
-        annotation_sheets.write_sheet(
-            rows.select(SHEET_COLUMNS),
-            rows.select("pair_id", pl.col("armm_confidence").alias("confidence"), "band"),
-            out,
-            name,
-            spec.stem,
+def make_annotation_sheet(
+    scored_path: str = "../rs-graph-europepmc/outputs/sample-pairs-scored.parquet",
+    hits_path: str = "../rs-graph-europepmc/outputs/github-hits-all.parquet",
+    review_dir: str = "../rs-graph-europepmc/review",
+) -> pl.DataFrame:
+    """Write Eva's link-location sheet for matched pairs; return taken and pool counts."""
+    has_published_doi = pl.col("published_doi").is_not_null()
+    pairs = (
+        pl.read_parquet(scored_path)
+        .filter(
+            (pl.col("armm_label") == "match")
+            & ~pl.col("published_pair_in_rs_graph").fill_null(False)
         )
-    print(counts)
-    return counts
+        .with_columns(
+            pl.col("ppr_id").alias("article_id"),
+            pl.coalesce("published_doi", "doi").alias("primary_doi"),
+            pl.when(has_published_doi).then(pl.col("doi")).alias("alternate_doi"),
+            ("https://europepmc.org/article/PPR/" + pl.col("ppr_id")).alias("article_url"),
+        )
+    )
+    hits = pl.read_parquet(hits_path).rename({"ppr_id": "article_id"})
+    return annotation_sheet.write_annotation_sheet(
+        pairs, hits, "europepmc", Path(review_dir), jats.AVAILABILITY_SECTIONS
+    )
