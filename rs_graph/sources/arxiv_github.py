@@ -107,6 +107,7 @@ ARXIV_API_BACKOFF_SECONDS = 30
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
 ANNOTATION_SIZE = annotation_sheets.SHEET_SIZE
 ANNOTATION_COLUMNS = annotation_sheets.SHEET_COLUMNS
+BODY_SECTIONS = (*annotation_sheets.JATS_BODY_SECTIONS, "conclusion")
 CODE_WORD_PATTERN = re.compile(r"\b(code|software|implementation|reproducib)", re.IGNORECASE)
 SEC_TITLE_SECTIONS = [
     (re.compile(r"acknowledg", re.IGNORECASE), "acknowledgements"),
@@ -859,12 +860,15 @@ def make_annotation_sheets(
     rs_graph_full_dir: str | None = None,
     seed: int = DEFAULT_SEED,
     n_rows: int = ANNOTATION_SIZE,
+    hits: pl.DataFrame | None = None,
 ) -> dict[str, int]:
-    """Write Eva's two blind annotation sheets and their confidence keys.
+    """Write Eva's three blind annotation sheets and their confidence keys.
 
     Sheet 1: n_rows random pairs at >= 0.9994, any section, github.com and github.io links.
     Sheet 2: availability links, half at 0.999-0.9994 and half at 0.99-0.999. A short band is
     taken whole and not filled from the other band. Labels: own code / used or cited / unclear.
+    Sheet 3: the same two bands for links in the paper body, outside availability statements;
+    `hits` (the per-link table) supplies the body links' URLs and contexts.
     """
     scored = flag_availability(
         _scored_with_dois(scored_pairs_path, published_dois_path, rs_graph_full_dir)
@@ -893,16 +897,28 @@ def make_annotation_sheets(
         shuffle_draw=True,
         mix=True,
     )
+    sheet3_spec = annotation_sheets.SheetSpec(
+        stem="sheet3-body-40",
+        bands=sheet2_spec.bands,
+        pool=annotation_sheets.body_link_pool(BODY_SECTIONS),
+        sort_by=sort_by,
+        shuffle_draw=True,
+        mix=True,
+    )
     sheet1, _ = annotation_sheets.draw_sheet(scored, sheet1_spec, seed)
     sheet2, sheet2_counts = annotation_sheets.draw_sheet(scored, sheet2_spec, seed)
+    sheet3, sheet3_counts = annotation_sheets.draw_sheet(scored, sheet3_spec, seed)
+    sheet3 = annotation_sheets.attach_body_hits(sheet3, hits, ("arxiv_id",), BODY_SECTIONS)
     sheet1 = _sheet_rows(sheet1, "arxiv-g", False)
     sheet2 = _sheet_rows(sheet2, "arxiv-a", True)
+    sheet3 = _sheet_rows(sheet3, "arxiv-b", False)
     counts = {"sheet1_>=0.9994": len(sheet1)}
-    for band in sheet2_spec.bands:
-        counts[f"sheet2_{band.label}"] = sheet2_counts[band.label]
-        counts[f"sheet2_{band.label}_pool"] = sheet2_counts[f"{band.label}_pool"]
+    for number, drawn_counts in ((2, sheet2_counts), (3, sheet3_counts)):
+        for band in sheet2_spec.bands:
+            counts[f"sheet{number}_{band.label}"] = drawn_counts[band.label]
+            counts[f"sheet{number}_{band.label}_pool"] = drawn_counts[f"{band.label}_pool"]
 
-    for sheet, spec in [(sheet1, sheet1_spec), (sheet2, sheet2_spec)]:
+    for sheet, spec in [(sheet1, sheet1_spec), (sheet2, sheet2_spec), (sheet3, sheet3_spec)]:
         annotation_sheets.write_sheet(
             sheet.select(ANNOTATION_COLUMNS),
             sheet.select(annotation_sheets.KEY_COLUMNS),

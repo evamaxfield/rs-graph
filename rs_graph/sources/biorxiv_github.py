@@ -594,8 +594,12 @@ def make_annotation_sheets(
     review_dir: str = "../rs-graph-biorxiv/review",
     n_rows: int = ANNOTATION_ROWS,
     seed: int = ANNOTATION_SEED,
+    hits: pl.DataFrame | None = None,
 ) -> dict[str, int]:
-    """Write two blind 40-row sheets plus keys: general >= 0.9994 and availability below it.
+    """Write three blind 40-row sheets plus keys (general, availability, body).
+
+    Sheet 3 shows body-section links outside availability statements; `hits` (the per-link
+    table) supplies their URLs and contexts.
 
     Labels: own code | used or cited | unclear. github.io links count; repo_url is the
     reconstructed github.com form. A band with too few pairs is taken whole, never topped up.
@@ -624,15 +628,31 @@ def make_annotation_sheets(
         shuffle_draw=True,
         mix=True,
     )
+    sheet3_spec = annotation_sheets.SheetSpec(
+        stem=f"sheet3-body-{n_rows}",
+        bands=sheet2_spec.bands,
+        pool=annotation_sheets.body_link_pool(annotation_sheets.JATS_BODY_SECTIONS),
+        sort_by=None,
+        shuffle_draw=True,
+        mix=True,
+    )
     general, general_counts = annotation_sheets.draw_sheet(scored, sheet1_spec, seed)
     availability, availability_counts = annotation_sheets.draw_sheet(scored, sheet2_spec, seed)
+    body, body_counts = annotation_sheets.draw_sheet(scored, sheet3_spec, seed)
+    body = annotation_sheets.attach_body_hits(
+        body, hits, ("meca_key",), annotation_sheets.JATS_BODY_SECTIONS
+    )
     counts: dict[str, int] = {">=0.9994": general_counts[">=0.9994"]}
     for band in sheet2_spec.bands:
         counts[band.label] = availability_counts[band.label]
+    for band in sheet3_spec.bands:
+        counts[f"sheet3 {band.label}"] = body_counts[band.label]
+        counts[f"sheet3 {band.label} pool"] = body_counts[f"{band.label}_pool"]
 
     for spec, frame, prefix in [
         (sheet1_spec, general, "bx-g"),
         (sheet2_spec, availability, "bx-a"),
+        (sheet3_spec, body, "bx-b"),
     ]:
         sheet, key = _annotation_rows(frame, prefix)
         annotation_sheets.write_sheet(sheet, key, out, SERVER, spec.stem)

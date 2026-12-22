@@ -1033,6 +1033,9 @@ def with_primary_doi(pairs: pl.DataFrame) -> pl.DataFrame:
 ###############################################################################
 # Step 6 (local): annotation sheets for Eva
 
+# Body sections of the PDF and DOCX heading classifier, for sheet 3
+BODY_SECTIONS = ("abstract", "footnote", "introduction", "methods", "results_discussion")
+
 
 def _sheet_row(row: dict[str, Any], pair_id: str) -> dict[str, Any]:
     primary = row["primary_doi"]
@@ -1059,13 +1062,16 @@ def make_annotation_sheets(
     scored_pairs_path: str | Path,
     review_dir: str | Path,
     seed: int = DEFAULT_SEED,
+    hits: pl.DataFrame | None = None,
 ) -> dict[str, dict[str, int]]:
-    """Write Eva's two blind 40-row sheets (labels: own code / used or cited / unclear) + keys.
+    """Write Eva's three blind 40-row sheets (labels: own code / used or cited / unclear).
 
     Sheet 1: random pairs >= 0.9994, any section, github.com and github.io links.
     Sheet 2: pairs with an availability-group link (code/data availability statement or the
     OSF data-links field), 20 at 0.999-0.9994 and 20 at 0.99-0.999. A short band is taken
     whole and not filled from other bands.
+    Sheet 3: the same two bands for body-section links outside availability; `hits` (the
+    per-link table) supplies their URLs and contexts.
     """
     from rs_graph.sources import annotation_sheets
 
@@ -1091,13 +1097,28 @@ def make_annotation_sheets(
             shuffle_draw=True,
             mix=True,
         ),
+        "sheet3-body": annotation_sheets.SheetSpec(
+            stem="sheet3-body-40",
+            bands=annotation_sheets.NEAR_MISS_BANDS,
+            pool=annotation_sheets.body_link_pool(BODY_SECTIONS),
+            sort_by=sort_by,
+            shuffle_draw=True,
+            mix=True,
+        ),
     }
     counts: dict[str, dict[str, int]] = {}
     for sheet, spec in specs.items():
         drawn, drawn_counts = annotation_sheets.draw_sheet(scored, spec, seed)
         counts[sheet] = {band.label: drawn_counts[band.label] for band in spec.bands}
+        if sheet == "sheet3-body":
+            counts[sheet].update(
+                {f"{b.label}_pool": drawn_counts[f"{b.label}_pool"] for b in spec.bands}
+            )
+            drawn = annotation_sheets.attach_body_hits(
+                drawn, hits, ("preprint_id",), BODY_SECTIONS
+            )
         rows = drawn.to_dicts()
-        prefix = "g" if sheet == "sheet1-general" else "a"
+        prefix = {"sheet1-general": "g", "sheet2-availability": "a", "sheet3-body": "b"}[sheet]
         sheet_rows, key_rows = [], []
         for i, row in enumerate(rows, start=1):
             pair_id = f"{PROVIDER}-{prefix}{i:03d}"

@@ -767,6 +767,14 @@ SHEET2 = annotation_sheets.SheetSpec(
     shuffle_draw=False,
     mix=True,
 )
+SHEET3 = annotation_sheets.SheetSpec(
+    stem="sheet3-body-40",
+    bands=annotation_sheets.NEAR_MISS_BANDS,
+    pool=annotation_sheets.body_link_pool(annotation_sheets.JATS_BODY_SECTIONS),
+    sort_by=None,
+    shuffle_draw=False,
+    mix=True,
+)
 
 
 def _sheet_rows(df: pl.DataFrame, prefix: str) -> pl.DataFrame:
@@ -797,9 +805,11 @@ def make_annotation_sheets(
     seed: int = DEFAULT_SEED,
     cache_dir: str | Path | None = None,
     source: str = "pmc",
+    hits: pl.DataFrame | None = None,
 ) -> dict[str, int]:
-    """Write two blind 40-row sheets (general >= 0.9994; availability near misses) and keys.
+    """Write three blind 40-row sheets (general; availability and body near misses) and keys.
 
+    Sheet 3 shows body-section links; `hits` (the per-link table) supplies their contexts.
     Labels to fill: own code / used or cited / unclear. Returns the row count per band.
     """
     out_path = Path(out_dir)
@@ -809,17 +819,23 @@ def make_annotation_sheets(
     )
     general, general_counts = annotation_sheets.draw_sheet(matches, SHEET1, seed)
     near_misses, near_counts = annotation_sheets.draw_sheet(matches, SHEET2, seed)
+    body, body_counts = annotation_sheets.draw_sheet(matches, SHEET3, seed)
+    body = annotation_sheets.attach_body_hits(
+        body, hits, ("pmcid",), annotation_sheets.JATS_BODY_SECTIONS
+    )
     counts: dict[str, int] = {"sheet1 >=0.9994": general_counts[">=0.9994"]}
-    for band in SHEET2.bands:
-        pool_size = near_counts[f"{band.label}_pool"]
-        if pool_size < band.size:
-            print(f"Band {band.label} has only {pool_size} pairs; taking all of them")
-        counts[f"sheet2 {band.label}"] = near_counts[band.label]
+    for number, drawn_counts in ((2, near_counts), (3, body_counts)):
+        for band in SHEET2.bands:
+            pool_size = drawn_counts[f"{band.label}_pool"]
+            if pool_size < band.size:
+                print(f"Band {band.label} has only {pool_size} pairs; taking all of them")
+            counts[f"sheet{number} {band.label}"] = drawn_counts[band.label]
 
     cache_path = Path(cache_dir) if cache_dir else None
     for spec, frame, prefix in [
         (SHEET1, general, f"{source}-g"),
         (SHEET2, near_misses, f"{source}-a"),
+        (SHEET3, body, f"{source}-b"),
     ]:
         rows = _sheet_rows(add_primary_and_alternate_dois(frame, cache_path), prefix)
         annotation_sheets.write_sheet(

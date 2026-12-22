@@ -62,6 +62,15 @@ NEAR_MISS_BANDS = (
     Band("0.99-0.999", 0.99, 0.999, BAND_SIZE),
 )
 AVAILABILITY_POOL = pl.col("in_availability_statement")
+# Sections of the shared JATS classifier that count as paper body for sheet 3
+JATS_BODY_SECTIONS = (
+    "abstract",
+    "footnote",
+    "introduction",
+    "methods",
+    "results_discussion",
+    "body_other",
+)
 
 ###############################################################################
 
@@ -71,6 +80,33 @@ def body_link_pool(body_sections: Iterable[str]) -> pl.Expr:
     return pl.col("sections").list.eval(pl.element().is_in(list(body_sections))).list.any() & (
         ~pl.col("in_availability_statement")
     )
+
+
+def attach_body_hits(
+    pairs: pl.DataFrame,
+    hits: pl.DataFrame | None,
+    key_columns: tuple[str, ...],
+    body_sections: Iterable[str],
+) -> pl.DataFrame:
+    """Swap each pair's url and contexts for those of its body-section hits, when known."""
+    if hits is None:
+        return pairs
+    keys = [*key_columns, "repo_identifier"]
+    body = (
+        hits.filter(
+            pl.col("section").is_in(list(body_sections)) & (pl.col("parse_status") == "ok")
+        )
+        .group_by(keys, maintain_order=True)
+        .agg(
+            pl.col("url").first().alias("_body_url"),
+            pl.col("context").alias("_body_contexts"),
+        )
+    )
+    joined = pairs.join(body, on=keys, how="left")
+    return joined.with_columns(
+        pl.coalesce("_body_url", "url").alias("url"),
+        pl.coalesce("_body_contexts", "contexts").alias("contexts"),
+    ).drop("_body_url", "_body_contexts")
 
 
 def draw_sheet(

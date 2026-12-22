@@ -572,13 +572,16 @@ def make_annotation_sheets(
     preprints: pl.DataFrame,
     out_dir: str | Path,
     seed: int = DEFAULT_SEED,
+    hits: pl.DataFrame | None = None,
 ) -> dict[str, int]:
-    """Write Eva's two 40-row blind sheets and their key files from already-scored pairs.
+    """Write Eva's three 40-row blind sheets and their key files from already-scored pairs.
 
     Sheet 1: 40 random pairs at >= 0.9994, any section, github.com and github.io links.
     Sheet 2: availability-statement pairs, 20 at 0.999-0.9994 and 20 at 0.99-0.999; a short
     band is taken whole, never filled from another band. Labels: own code / used or cited /
     unclear.
+    Sheet 3: the same two bands for body-section links outside availability statements;
+    `hits` (the per-link table) supplies their URLs and contexts.
     """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -606,20 +609,34 @@ def make_annotation_sheets(
         shuffle_draw=False,
         mix=True,
     )
+    sheet3_spec = annotation_sheets.SheetSpec(
+        stem="sheet3-body-40",
+        bands=annotation_sheets.NEAR_MISS_BANDS,
+        pool=annotation_sheets.body_link_pool(annotation_sheets.JATS_BODY_SECTIONS),
+        sort_by=None,
+        shuffle_draw=False,
+        mix=True,
+    )
     sheet1, sheet1_counts = annotation_sheets.draw_sheet(pool, sheet1_spec, seed)
     sheet2, sheet2_counts = annotation_sheets.draw_sheet(pool, sheet2_spec, seed)
+    sheet3, sheet3_counts = annotation_sheets.draw_sheet(pool, sheet3_spec, seed)
+    sheet3 = annotation_sheets.attach_body_hits(
+        sheet3, hits, ("ppr_id",), annotation_sheets.JATS_BODY_SECTIONS
+    )
     counts = {
         "sheet1_>=0.9994": sheet1_counts[">=0.9994"],
         "sheet1_pool": sheet1_counts[">=0.9994_pool"],
     }
-    for band in sheet2_spec.bands:
-        counts[f"sheet2_{band.label}"] = sheet2_counts[band.label]
-        counts[f"sheet2_{band.label}_pool"] = sheet2_counts[f"{band.label}_pool"]
+    for number, drawn_counts in ((2, sheet2_counts), (3, sheet3_counts)):
+        for band in sheet2_spec.bands:
+            counts[f"sheet{number}_{band.label}"] = drawn_counts[band.label]
+            counts[f"sheet{number}_{band.label}_pool"] = drawn_counts[f"{band.label}_pool"]
 
     name = SOURCE_NAME.removesuffix("-github")
     for spec, frame, prefix in [
         (sheet1_spec, sheet1, f"{name}-g"),
         (sheet2_spec, sheet2, f"{name}-a"),
+        (sheet3_spec, sheet3, f"{name}-b"),
     ]:
         rows = _sheet_rows(frame, prefix)
         annotation_sheets.write_sheet(

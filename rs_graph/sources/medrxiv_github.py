@@ -619,11 +619,16 @@ def _annotation_rows(df: pl.DataFrame, prefix: str) -> pl.DataFrame:
 
 
 def make_annotation_sheets(
-    scored_df: pl.DataFrame, review_dir: Path, seed: int = ANNOTATION_SEED
+    scored_df: pl.DataFrame,
+    review_dir: Path,
+    seed: int = ANNOTATION_SEED,
+    hits: pl.DataFrame | None = None,
 ) -> dict[str, int]:
-    """Write two blind 40-row sheets (passing pairs; availability pairs below 0.9994) and keys.
+    """Write three blind 40-row sheets (passing, availability and body pairs).
 
-    Labels: own code / used or cited / unclear. Returns the row count per band.
+    Sheet 3 shows body-section links outside availability statements; `hits` (the per-link
+    table) supplies their URLs and contexts. Labels: own code / used or cited / unclear.
+    Returns the row count per band.
     """
     review_dir.mkdir(parents=True, exist_ok=True)
     confidence = pl.col("armm_confidence")
@@ -647,15 +652,31 @@ def make_annotation_sheets(
         shuffle_draw=False,
         mix=True,
     )
+    sheet3_spec = annotation_sheets.SheetSpec(
+        stem="sheet3-body-40",
+        bands=annotation_sheets.NEAR_MISS_BANDS,
+        pool=annotation_sheets.body_link_pool(annotation_sheets.JATS_BODY_SECTIONS),
+        sort_by=None,
+        shuffle_draw=False,
+        mix=True,
+    )
     sheet1, sheet1_counts = annotation_sheets.draw_sheet(matched, sheet1_spec, seed)
     sheet2, sheet2_counts = annotation_sheets.draw_sheet(matched, sheet2_spec, seed)
+    sheet3, sheet3_counts = annotation_sheets.draw_sheet(matched, sheet3_spec, seed)
+    sheet3 = annotation_sheets.attach_body_hits(
+        sheet3, hits, ("key",), annotation_sheets.JATS_BODY_SECTIONS
+    )
     counts = {">=0.9994": sheet1_counts[">=0.9994"]}
     for band in sheet2_spec.bands:
         counts[band.label] = sheet2_counts[band.label]
+    for band in sheet3_spec.bands:
+        counts[f"sheet3 {band.label}"] = sheet3_counts[band.label]
+        counts[f"sheet3 {band.label} pool"] = sheet3_counts[f"{band.label}_pool"]
 
     for spec, frame, prefix in (
         (sheet1_spec, sheet1, "mx-g"),
         (sheet2_spec, sheet2, "mx-a"),
+        (sheet3_spec, sheet3, "mx-b"),
     ):
         rows = _annotation_rows(frame, prefix)
         annotation_sheets.write_sheet(
