@@ -1,6 +1,10 @@
 """arXiv: LaTeX source, read from the bulk source tars on S3 (requester pays, us-east-1).
 
-Outputs and run scripts live in research/rs-graph-arxiv/.
+arXiv publishes its source as about 5,000 tars. Each tar holds many submissions, and each
+submission is a gzip of a LaTeX source tar (or a single .tex, or a PDF). Tars have no index,
+so a tar is downloaded whole and scanned, and every sampled paper in it is read in one pass.
+The published DOI comes from the arXiv API's `arxiv:doi` field. Outputs and run scripts live
+in research/rs-graph-arxiv/.
 """
 
 from __future__ import annotations
@@ -17,7 +21,8 @@ from typing import Any
 
 import polars as pl
 
-from . import documents, pipeline
+from . import api_cache, documents, extract, http_fetch
+from .http_fetch import ObjectUrls
 
 ###############################################################################
 
@@ -32,7 +37,11 @@ def arxiv_doi(arxiv_id: str) -> str:
 
 
 def arxiv_id_from_member(name: str) -> str:
-    """Return the arXiv ID a tar member's file name stands for."""
+    """Return the arXiv ID a tar member's file name stands for.
+
+    Members are named like `2101/2101.00001.gz` or, for old papers, `hep-th/9901001.gz`, which
+    is flattened to `hep-th9901001`. The old-style pattern turns that back to `hep-th/9901001`.
+    """
     stem = name.rsplit("/", 1)[-1]
     for suffix in (".gz", ".pdf"):
         stem = stem.removesuffix(suffix)
@@ -61,13 +70,13 @@ def list_articles(cache_dir: Path) -> pl.DataFrame:
 
 
 def _scan_tar(
-    tar_name: str, wanted: dict[str, dict[str, Any]], presigned: dict[str, str] | None
-) -> list[pipeline.PaperResult]:
-    reader = documents.Reader(presigned)
-    results: list[pipeline.PaperResult] = []
+    tar_name: str, wanted: dict[str, dict[str, Any]], object_urls: ObjectUrls
+) -> list[extract.PaperResult]:
+    """Download one bulk tar, read each wanted paper in it, and report the ones not found."""
+    results: list[extract.PaperResult] = []
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "src.tar"
-        reader.download(ARXIV_BUCKET, tar_name, path)
+        http_fetch.download_url_to(object_urls[f"{ARXIV_BUCKET}/{tar_name}"], path)
         with tarfile.open(path) as outer:
             for member in outer:
                 arxiv_id = arxiv_id_from_member(member.name)
@@ -91,16 +100,16 @@ def _scan_tar(
     return results
 
 
-def iter_papers(
-    rows: list[dict[str, Any]], reader: documents.Reader, workers: int
-) -> Iterator[pipeline.PaperResult]:
+def read_in_bulk(
+    rows: list[dict[str, Any]], object_urls: ObjectUrls, workers: int
+) -> Iterator[extract.PaperResult]:
     """Download each tar once and read every framed paper in it, tars in parallel."""
     by_tar: dict[str, dict[str, dict[str, Any]]] = {}
     for row in rows:
         by_tar.setdefault(row["tar"], {})[str(row["article_id"])] = row
     with ProcessPoolExecutor(max_workers=workers) as executor:
         futures = [
-            executor.submit(_scan_tar, tar, wanted, reader.presigned)
+            executor.submit(_scan_tar, tar, wanted, object_urls)
             for tar, wanted in by_tar.items()
         ]
         for done, future in enumerate(as_completed(futures), start=1):
@@ -112,22 +121,19 @@ ARXIV_API_URL = "https://export.arxiv.org/api/query"
 ARXIV_API_BATCH = 100
 ARXIV_API_DELAY_SECONDS = 3
 ARXIV_API_RETRIES = 4
-ARXIV_API_BACKOFF_SECONDS = 30
+ARXIV_API_RATE_LIMIT_WAIT_SECONDS = 30
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
 
 
 def _arxiv_api_entries(batch: list[str]) -> dict[str, str]:
     """Return each ID's raw Atom entry (an empty string when arXiv has none)."""
-    for attempt in range(1, ARXIV_API_RETRIES + 1):
-        response = documents.thread_session().get(
-            ARXIV_API_URL,
-            params={"id_list": ",".join(batch), "max_results": len(batch)},
-            timeout=documents.HTTP_TIMEOUT_SECONDS,
-        )
-        if response.status_code != 429 or attempt == ARXIV_API_RETRIES:
-            break
-        time.sleep(ARXIV_API_BACKOFF_SECONDS * attempt)
-    response.raise_for_status()
+    response = http_fetch.get_with_retries(
+        ARXIV_API_URL,
+        {"id_list": ",".join(batch), "max_results": len(batch)},
+        tries=ARXIV_API_RETRIES,
+        rate_limit_wait_seconds=ARXIV_API_RATE_LIMIT_WAIT_SECONDS,
+    )
+    assert response is not None
     found = dict.fromkeys(batch, "")
     for entry in ET.fromstring(response.content).findall("atom:entry", ATOM_NS):
         entry_id = (entry.findtext("atom:id", "", ATOM_NS) or "").split("/abs/")[-1]
@@ -142,22 +148,24 @@ def published_dois(
     folder = cache / "published_doi" / "arxiv_api"
     ids = sorted({r["article_id"] for r in rows})
     result: dict[str, str | None] = {}
-    todo = [i for i in ids if not (folder / f"{documents.safe_name(i)}.json").exists()]
+    uncached_ids = [i for i in ids if not (folder / f"{api_cache.safe_name(i)}.json").exists()]
     entries: dict[str, str] = {}
-    for start in range(0, len(todo), ARXIV_API_BATCH):
-        batch = todo[start : start + ARXIV_API_BATCH]
+    for start in range(0, len(uncached_ids), ARXIV_API_BATCH):
+        batch = uncached_ids[start : start + ARXIV_API_BATCH]
         try:
             entries.update(_arxiv_api_entries(batch))
-        except documents.RESPONSE_ERRORS as error:
+        except api_cache.LOOKUP_ERRORS as error:
             responses.extend(
-                documents.response_row("arxiv_api", i, False, str(error)[:300], "", None)
+                api_cache.response_row(
+                    "arxiv_api", i, False, api_cache.error_text(error), "", None
+                )
                 for i in batch
             )
         time.sleep(ARXIV_API_DELAY_SECONDS)
     for arxiv_id in ids:
-        if arxiv_id in todo and arxiv_id not in entries:
+        if arxiv_id in uncached_ids and arxiv_id not in entries:
             continue
-        ok, data = documents.cached_lookup(
+        ok, data = api_cache.cached_api_call(
             "arxiv_api",
             arxiv_id,
             folder,
@@ -173,12 +181,12 @@ def published_dois(
     return result
 
 
-SOURCE = pipeline.Source(
+SOURCE = extract.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-arxiv",
     article_url="https://arxiv.org/abs/{article_id}",
     list_articles=list_articles,
-    iter_papers=iter_papers,
+    read_in_bulk=read_in_bulk,
     workers=12,
     published_dois=published_dois,
 )

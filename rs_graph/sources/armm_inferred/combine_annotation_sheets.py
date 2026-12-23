@@ -1,8 +1,8 @@
 """Combine the per-source annotation sheets into the one sheet that gets annotated.
 
 Run `python -m rs_graph.sources.armm_inferred.combine_annotation_sheets` from rs-graph/.
-It reads
-each forward source's sheet and key, checks that the columns match `annotation_sheet` and that
+It reads each forward source's sheet and key, checks that the columns match
+`annotation_sheet` and that
 `example_id` is unique, shuffles the rows once (seed 20261222) and writes the sheet and key to
 research/rs-graph-armm-inferred-annotation/. The `source` column records where each example came
 from. It refuses to overwrite.
@@ -14,8 +14,9 @@ from pathlib import Path
 
 import polars as pl
 
-from . import annotation_sheet, pipeline
-from .pipeline import DATA_ROOT
+from . import annotation_sheet, sources
+from .enrich import DEFAULT_SEED
+from .extract import DATA_ROOT
 
 ###############################################################################
 
@@ -24,7 +25,7 @@ SHEET_NAME = "eva-annotation-armm-inferred-combined.csv"
 KEY_NAME = "eva-annotation-armm-inferred-combined-key.csv"
 
 
-def combine(out_dir: Path = OUT_DIR, seed: int = pipeline.DEFAULT_SEED) -> pl.DataFrame:
+def combine(out_dir: Path = OUT_DIR, seed: int = DEFAULT_SEED) -> pl.DataFrame:
     """Write the combined sheet and key; return the combined sheet."""
     sheet_path, key_path = out_dir / SHEET_NAME, out_dir / KEY_NAME
     if sheet_path.exists() or key_path.exists():
@@ -33,9 +34,7 @@ def combine(out_dir: Path = OUT_DIR, seed: int = pipeline.DEFAULT_SEED) -> pl.Da
     sheets: list[pl.DataFrame] = []
     keys: list[pl.DataFrame] = []
     for source in annotation_sheet.FORWARD_SOURCES:
-        folder = annotation_sheet.review_dir(f"rs-graph-{source}")
-        if source == "pmc":
-            folder = annotation_sheet.review_dir("rs-graph-pmc-github")
+        folder = annotation_sheet.review_dir(sources.SOURCES[source].data_folder)
         stem = f"eva-annotation-{source}-armm-inferred-50"
         sheet = pl.read_csv(folder / f"{stem}.csv", infer_schema=False)
         key = pl.read_csv(folder / f"{stem}-key.csv", infer_schema=False).with_columns(
@@ -73,9 +72,7 @@ def combine_v2(out_dir: Path = OUT_DIR) -> int:
     new_sheets: dict[str, dict[str, str]] = {}
     new_keys: dict[str, dict[str, str]] = {}
     for source in annotation_sheet.FORWARD_SOURCES:
-        folder = annotation_sheet.review_dir(
-            "rs-graph-pmc-github" if source == "pmc" else f"rs-graph-{source}"
-        )
+        folder = annotation_sheet.review_dir(sources.SOURCES[source].data_folder)
         stem = f"eva-annotation-{source}-armm-inferred-50"
         olds = pl.read_csv(folder / f"{stem}.csv", infer_schema=False)["example_id"].to_list()
         news = pl.read_csv(folder / f"{stem}-v2.csv", infer_schema=False).to_dicts()

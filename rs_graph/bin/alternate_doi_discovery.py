@@ -39,6 +39,7 @@ from rs_graph.enrichment.article import (
     _increment_call_count_and_check,
     _setup_open_alex,
     get_semantic_scholar_papers_batch,
+    semantic_scholar_paper_id,
 )
 from rs_graph.utils.identifier_normalization import normalize_doi
 
@@ -114,15 +115,6 @@ class ProcessingTimes:
 ###############################################################################
 
 
-def _doi_to_ss_id(doi: str) -> str:
-    """Convert a DOI to a Semantic Scholar paper ID string."""
-    normalized = normalize_doi(doi)
-    if "arxiv" in normalized:
-        search_id = normalized.split("arxiv.")[-1]
-        return f"ARXIV:{search_id}"
-    return f"DOI:{normalized}"
-
-
 def _get_dois_from_semantic_scholar_batch(
     dois: list[str],
     api_key: str | None = None,
@@ -133,7 +125,9 @@ def _get_dois_from_semantic_scholar_batch(
     Uses POST /paper/batch to fetch up to 500 papers at once.
     Returns a mapping from input DOI -> resolved DOI (or None if not found).
     """
-    papers = get_semantic_scholar_papers_batch([_doi_to_ss_id(doi) for doi in dois], api_key)
+    papers = get_semantic_scholar_papers_batch(
+        [semantic_scholar_paper_id(doi) for doi in dois], api_key
+    )
     return {
         doi: external_ids.get("DOI") if external_ids else None
         for doi, external_ids in zip(dois, papers, strict=False)

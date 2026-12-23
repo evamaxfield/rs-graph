@@ -1,6 +1,10 @@
 """EarthArXiv: the PDF of each preprint, from the Janeway API, plus supplementary-file links.
 
-Supplementary-file links are platform metadata and are marked `link_origin = platform_metadata`.
+EarthArXiv runs on Janeway, whose API lists every preprint with its PDF files and any
+supplementary files. The current PDF is read for GitHub links, and the URLs of supplementary
+files are also searched (a link there is the author's own deposit). The published DOI is the
+`doi` field of the same API record. Supplementary-file links are platform metadata and are
+marked `link_origin = platform_metadata`.
 Outputs and run scripts live in research/rs-graph-eartharxiv/.
 """
 
@@ -13,7 +17,8 @@ from typing import Any
 
 import polars as pl
 
-from . import documents, links, pipeline
+from . import api_cache, documents, extract, http_fetch, links
+from .http_fetch import ObjectUrls
 
 ###############################################################################
 
@@ -34,34 +39,41 @@ def _pdf_urls(record: dict[str, Any]) -> list[str]:
     return [url for _, url in sorted(found, reverse=True)]
 
 
-def list_articles(cache_dir: Path) -> pl.DataFrame:
-    """Return every EarthArXiv preprint from the API, with its PDF and supplementary URLs."""
-    rows: list[dict[str, Any]] = []
+def article_row(record: dict[str, Any]) -> dict[str, Any]:
+    """Return one frame row from an API record: its IDs, PDF URLs and supplementary URLs."""
+    return {
+        "article_id": str(record["pk"]),
+        "source_doi": documents.clean_doi(record.get("preprint_doi")),
+        "pdf_urls": _pdf_urls(record),
+        "supplementary_urls": [
+            s.get("url") or "" for s in record.get("supplementary_files") or []
+        ],
+    }
+
+
+def _all_api_records() -> list[dict[str, Any]]:
+    """Page through the whole preprint API and return every record."""
+    records: list[dict[str, Any]] = []
     url: str | None = f"{API_URL}?limit={API_PAGE_SIZE}&offset=0"
     while url:
-        response = documents.http_get(url)
+        response = http_fetch.get_with_retries(url)
         assert response is not None
         data = response.json()
-        rows.extend(
-            {
-                "article_id": str(r["pk"]),
-                "source_doi": documents.clean_doi(r.get("preprint_doi")),
-                "pdf_urls": _pdf_urls(r),
-                "supplementary_urls": [
-                    s.get("url") or "" for s in r.get("supplementary_files") or []
-                ],
-            }
-            for r in data["results"]
-        )
+        records.extend(data["results"])
         url = data.get("next")
         time.sleep(1)
-    return pl.DataFrame(rows)
+    return records
 
 
-def fetch(row: dict[str, Any], reader: documents.Reader) -> bytes | None:
+def list_articles(cache_dir: Path) -> pl.DataFrame:
+    """Return every EarthArXiv preprint from the API, with its PDF and supplementary URLs."""
+    return pl.DataFrame([article_row(record) for record in _all_api_records()])
+
+
+def fetch(row: dict[str, Any], object_urls: ObjectUrls) -> bytes | None:
     """Fetch the current PDF; a newer file version that is not public yet falls back."""
     for pdf_url in row.get("pdf_urls") or []:
-        response = documents.http_get(pdf_url)
+        response = http_fetch.get_with_retries(pdf_url)
         if response is not None and len(response.content) <= MAX_PDF_BYTES:
             return response.content
     return None
@@ -85,22 +97,18 @@ def published_dois(
     folder = cache / "published_doi" / "janeway_api"
     wanted = {r["article_id"] for r in rows}
     result: dict[str, str | None] = {}
-    if all((folder / f"{pk}.json").exists() for pk in wanted):
-        records: dict[str, dict[str, Any]] = {}
-    else:
-        records = {}
-        url: str | None = f"{API_URL}?limit={API_PAGE_SIZE}&offset=0"
-        while url:
-            response = documents.http_get(url)
-            assert response is not None
-            data = response.json()
-            records.update({str(r["pk"]): r for r in data["results"] if str(r["pk"]) in wanted})
-            url = data.get("next")
-            time.sleep(1)
+    records: dict[str, dict[str, Any]] = {}
+    # The API is only paged through when some wanted record is not cached yet
+    if not all((folder / f"{pk}.json").exists() for pk in wanted):
+        records = {
+            str(record["pk"]): record
+            for record in _all_api_records()
+            if str(record["pk"]) in wanted
+        }
     for pk in sorted(wanted):
         if pk not in records and not (folder / f"{pk}.json").exists():
             continue
-        ok, record = documents.cached_lookup(
+        ok, record = api_cache.cached_api_call(
             "janeway_api",
             pk,
             folder,
@@ -112,7 +120,7 @@ def published_dois(
     return result
 
 
-SOURCE = pipeline.Source(
+SOURCE = extract.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-eartharxiv",
     article_url="https://eartharxiv.org/repository/view/{article_id}/",

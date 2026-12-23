@@ -1,6 +1,9 @@
 """Europe PMC: full-text XML of preprints only Europe PMC holds (SRC:PPR), from its REST API.
 
-PMCID articles are the pmc source. Outputs and run scripts live in research/rs-graph-europepmc/.
+Europe PMC's REST API lists preprints (`SRC:PPR`) with full text and serves each one's JATS XML.
+Preprints that have a PMCID are the `pmc` source instead. The published DOI comes from the
+"Preprint of" comment-correction link on the preprint record, which names the published
+article's record. Outputs and run scripts live in research/rs-graph-europepmc/.
 """
 
 from __future__ import annotations
@@ -10,7 +13,9 @@ from typing import Any
 
 import polars as pl
 
-from . import documents, pipeline
+from . import api_cache, documents, extract, http_fetch
+from .api_cache import LookupResult
+from .http_fetch import ObjectUrls
 
 ###############################################################################
 
@@ -25,7 +30,7 @@ def list_articles(cache_dir: Path) -> pl.DataFrame:
     rows: list[dict[str, Any]] = []
     cursor = "*"
     while True:
-        response = documents.http_get(
+        response = http_fetch.get_with_retries(
             f"{REST_BASE_URL}/search",
             {
                 "query": PREPRINT_QUERY,
@@ -50,9 +55,9 @@ def list_articles(cache_dir: Path) -> pl.DataFrame:
     )
 
 
-def fetch(row: dict[str, Any], reader: documents.Reader) -> bytes | None:
+def fetch(row: dict[str, Any], object_urls: ObjectUrls) -> bytes | None:
     """Fetch one preprint's full-text XML."""
-    response = documents.http_get(f"{REST_BASE_URL}/{row['article_id']}/fullTextXML")
+    response = http_fetch.get_with_retries(f"{REST_BASE_URL}/{row['article_id']}/fullTextXML")
     return response.content if response is not None and response.content.strip() else None
 
 
@@ -62,10 +67,11 @@ def read(row: dict[str, Any], data: bytes | None) -> documents.Paper | None:
 
 
 def _core_record(query: str) -> dict[str, Any]:
-    response = documents.thread_session().get(
+    """Return the first "core" record Europe PMC finds for a search query (empty if none)."""
+    response = http_fetch.thread_session().get(
         f"{REST_BASE_URL}/search",
         params={"query": query, "format": "json", "resultType": "core", "pageSize": 1},
-        timeout=documents.HTTP_TIMEOUT_SECONDS,
+        timeout=http_fetch.HTTP_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
     results = (response.json().get("resultList") or {}).get("result", [])
@@ -75,11 +81,15 @@ def _core_record(query: str) -> dict[str, Any]:
 def published_dois(
     rows: list[dict[str, Any]], cache: Path, responses: list[dict[str, Any]]
 ) -> dict[str, str | None]:
-    """Follow each preprint's "Preprint of" link to the published record and read its DOI."""
+    """Follow each preprint's "Preprint of" link to the published record and read its DOI.
+
+    A "Preprint of" comment correction is Europe PMC's record that this preprint was
+    published as another article, given as that article's source (such as MED or PMC) and ID.
+    """
     folder = cache / "published_doi"
 
-    def one(row: dict[str, Any]) -> tuple[bool, str | None]:
-        ok, preprint = documents.cached_lookup(
+    def lookup_published_doi(row: dict[str, Any]) -> LookupResult:
+        ok, preprint = api_cache.cached_api_call(
             "europepmc_preprint",
             row["article_id"],
             folder / "europepmc_preprint",
@@ -87,25 +97,25 @@ def published_dois(
             responses,
         )
         if not ok:
-            return False, None
+            return LookupResult(False)
         corrections = (preprint.get("commentCorrectionList") or {}).get("commentCorrection", [])
         targets = [c for c in corrections if c.get("type") == "Preprint of" and c.get("id")]
         if not targets:
-            return True, None
+            return LookupResult(True)
         key = f"{targets[0].get('source')}:{targets[0].get('id')}"
-        ok, published = documents.cached_lookup(
+        ok, published = api_cache.cached_api_call(
             "europepmc_published",
             key,
             folder / "europepmc_published",
             lambda: _core_record(f"EXT_ID:{targets[0]['id']} AND SRC:{targets[0]['source']}"),
             responses,
         )
-        return ok, documents.clean_doi(published.get("doi")) if ok else None
+        return LookupResult(ok, documents.clean_doi(published.get("doi")) if ok else None)
 
-    return documents.run_lookups(rows, one, 8, "Europe PMC published DOIs")
+    return api_cache.run_lookups(rows, lookup_published_doi, 8, "Europe PMC published DOIs")
 
 
-SOURCE = pipeline.Source(
+SOURCE = extract.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-europepmc",
     article_url="https://europepmc.org/article/PPR/{article_id}",

@@ -1,6 +1,10 @@
 """bioRxiv: full-text XML, read from the MECA zips on S3 (requester pays, us-east-1).
 
-Outputs and run scripts live in research/rs-graph-biorxiv/.
+Each preprint is a MECA zip (the package bioRxiv keeps per submission). The zip's directory and
+the one article XML are read with ranged GETs, so a whole package is never downloaded. The
+published DOI comes from the bioRxiv details API. medRxiv is the same service with another
+bucket and API server, so `meca_source` builds both. Outputs and run scripts live in
+research/rs-graph-biorxiv/.
 """
 
 from __future__ import annotations
@@ -8,23 +12,26 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import boto3
 import polars as pl
 
-from . import documents, pipeline
+from . import api_cache, documents, extract, http_fetch
+from .api_cache import LookupResult
+from .http_fetch import ObjectUrls
 
 ###############################################################################
 
 SOURCE_NAME = "biorxiv"
 BUCKET = "biorxiv-src-monthly"
 S3_PREFIXES = ("Current_Content/", "Back_Content/")
+API_URL = "https://api.biorxiv.org/details"
 
 
-def list_meca_objects(
-    bucket: str, prefixes: tuple[str, ...], reader: documents.Reader
-) -> pl.DataFrame:
-    """List every .meca object (key, size, last modified), one row per DOI-less package."""
-    import boto3
+def list_meca_objects(bucket: str, prefixes: tuple[str, ...]) -> pl.DataFrame:
+    """List every .meca object in a bioRxiv-family bucket (key, size, last modified).
 
+    Needs AWS credentials, so it only runs on the Mac, and only for a full run.
+    """
     client = boto3.client("s3", region_name="us-east-1")
     rows: list[dict[str, Any]] = []
     for prefix in prefixes:
@@ -44,25 +51,9 @@ def list_meca_objects(
     return pl.DataFrame(rows).sort("meca_key")
 
 
-def list_articles(cache_dir: Path) -> pl.DataFrame:
-    """Return one row per MECA package; the article ID and DOI come from the XML when read."""
-    objects = list_meca_objects(BUCKET, S3_PREFIXES, documents.Reader())
-    return objects.with_columns(
-        pl.col("meca_key").alias("article_id"), pl.lit(None, pl.String).alias("source_doi")
-    ).drop("last_modified")
-
-
-def fetch(row: dict[str, Any], reader: documents.Reader) -> bytes | None:
-    """Read the article XML out of the preprint's MECA zip, fetching only that member."""
-    return documents.read_meca_xml(reader, BUCKET, row["meca_key"], int(row["meca_bytes"]))
-
-
 def read(row: dict[str, Any], data: bytes | None) -> documents.Paper | None:
     """Read the article XML to text and links."""
     return documents.read_jats(data) if data else None
-
-
-API_URL = "https://api.biorxiv.org/details"
 
 
 def published_dois_for(server: str) -> Any:
@@ -71,43 +62,65 @@ def published_dois_for(server: str) -> Any:
     def lookup(
         rows: list[dict[str, Any]], cache: Path, responses: list[dict[str, Any]]
     ) -> dict[str, str | None]:
-        def get(doi: str) -> Any:
-            response = documents.thread_session().get(
-                f"{API_URL}/{server}/{doi}", timeout=documents.HTTP_TIMEOUT_SECONDS
+        def get_details(doi: str) -> Any:
+            response = http_fetch.thread_session().get(
+                f"{API_URL}/{server}/{doi}", timeout=http_fetch.HTTP_TIMEOUT_SECONDS
             )
             response.raise_for_status()
             return response.json()
 
-        def one(row: dict[str, Any]) -> tuple[bool, str | None]:
+        def lookup_published_doi(row: dict[str, Any]) -> LookupResult:
             doi = row["source_doi"]
-            ok, data = documents.cached_lookup(
+            ok, data = api_cache.cached_api_call(
                 f"{server}_api",
                 doi,
                 cache / "published_doi" / f"{server}_api",
-                lambda: get(doi),
+                lambda: get_details(doi),
                 responses,
             )
             if not ok:
-                return False, None
+                return LookupResult(False)
+            # The details record lists every version; the last one with a journal DOI wins
             found = [
                 r.get("published")
                 for r in (data or {}).get("collection") or []
                 if r.get("published") not in (None, "", "NA")
             ]
-            return True, documents.clean_doi(found[-1]) if found else None
+            return LookupResult(True, documents.clean_doi(found[-1]) if found else None)
 
-        return documents.run_lookups(rows, one, 4, f"{server} API published DOIs")
+        return api_cache.run_lookups(
+            rows, lookup_published_doi, 4, f"{server} API published DOIs"
+        )
 
     return lookup
 
 
-SOURCE = pipeline.Source(
-    name=SOURCE_NAME,
-    data_folder="rs-graph-biorxiv",
-    article_url="https://www.biorxiv.org/content/{source_doi}",
-    list_articles=list_articles,
-    fetch=fetch,
-    read=read,
-    workers=32,
-    published_dois=published_dois_for(SOURCE_NAME),
-)
+def meca_source(name: str, bucket: str, article_url: str) -> extract.Source:
+    """Build the source for one bioRxiv-family server (bioRxiv or medRxiv)."""
+
+    def list_articles(cache_dir: Path) -> pl.DataFrame:
+        """Return one row per MECA package; article ID and DOI are read from the XML later."""
+        objects = list_meca_objects(bucket, S3_PREFIXES)
+        return objects.with_columns(
+            pl.col("meca_key").alias("article_id"), pl.lit(None, pl.String).alias("source_doi")
+        ).drop("last_modified")
+
+    def fetch(row: dict[str, Any], object_urls: ObjectUrls) -> bytes | None:
+        """Read the article XML out of the preprint's MECA zip, fetching only that member."""
+        url = object_urls[f"{bucket}/{row['meca_key']}"]
+        with http_fetch.open_s3_object(url, int(row["meca_bytes"])) as meca_file:
+            return documents.read_meca_xml(meca_file)
+
+    return extract.Source(
+        name=name,
+        data_folder=f"rs-graph-{name}",
+        article_url=article_url,
+        list_articles=list_articles,
+        fetch=fetch,
+        read=read,
+        workers=32,
+        published_dois=published_dois_for(name),
+    )
+
+
+SOURCE = meca_source(SOURCE_NAME, BUCKET, "https://www.biorxiv.org/content/{source_doi}")

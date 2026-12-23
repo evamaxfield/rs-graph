@@ -180,6 +180,14 @@ def _increment_call_count_and_check() -> None:
 #######################################################################################
 
 
+def semantic_scholar_paper_id(doi: str) -> str:
+    """Return the Semantic Scholar paper ID of a DOI (`ARXIV:` for arXiv DOIs, else `DOI:`)."""
+    normalized = normalize_doi(doi)
+    if "arxiv" in normalized:
+        return f"ARXIV:{normalized.split('arxiv.')[-1]}"
+    return f"DOI:{normalized}"
+
+
 @cached(  # type: ignore[misc]
     cache=LRUCache(maxsize=2**12),
     key=lambda doi, semantic_scholar_api_key: hashkey(normalize_doi(doi)),
@@ -194,11 +202,7 @@ def get_updated_doi_from_semantic_scholar(
         doi = normalize_doi(doi)
 
         # Handle searchable ID
-        if "arxiv" in doi.lower():
-            search_id = doi.lower().split("arxiv.")[-1]
-            search_string = f"ARXIV:{search_id}"
-        else:
-            search_string = f"DOI:{doi}"
+        search_string = semantic_scholar_paper_id(doi)
 
         # Build API request
         url = f"https://api.semanticscholar.org/graph/v1/paper/{search_string}"

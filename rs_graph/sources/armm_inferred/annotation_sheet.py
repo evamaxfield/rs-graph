@@ -27,16 +27,17 @@ from typing import Any
 
 import polars as pl
 
-from . import pipeline
+from .enrich import ARMM_THRESHOLD, DEFAULT_SEED
+from .extract import DATA_ROOT
 
 ###############################################################################
 
-SEED = pipeline.DEFAULT_SEED
+SEED = DEFAULT_SEED
 # (name, low, high, rows): each draws `rows` rows from confidence in [low, high)
 SUB_BANDS = [
     ("0.95-0.99", 0.95, 0.99, 17),
     ("0.99-0.999", 0.99, 0.999, 17),
-    ("0.999-0.9994", 0.999, pipeline.ARMM_THRESHOLD, 16),
+    ("0.999-0.9994", 0.999, ARMM_THRESHOLD, 16),
 ]
 FORWARD_SOURCES = ("pmc", "arxiv", "biorxiv", "medrxiv", "psyarxiv", "europepmc")
 SHEET_CONTEXT_CHARS = 300
@@ -73,7 +74,7 @@ def example_id(source: str, article_id: str, repo_identifier: str) -> str:
 
 def review_dir(data_folder: str) -> Path:
     """Return the review folder of a source's data folder."""
-    return pipeline.DATA_ROOT / data_folder / "review"
+    return DATA_ROOT / data_folder / "review"
 
 
 def _sheet_frame(pairs: pl.DataFrame) -> pl.DataFrame:
@@ -137,14 +138,7 @@ def write_annotation_sheet(
     assert sheet.columns == SHEET_COLUMNS and sheet["example_id"].is_unique().all()
     out_dir.mkdir(parents=True, exist_ok=True)
     sheet.write_csv(sheet_path)
-    pairs.select(
-        "example_id",
-        "source",
-        "sub_band",
-        "armm_confidence",
-        "article_id",
-        "repo_identifier",
-    ).write_csv(key_path)
+    pairs.select(*KEY_COLUMNS).write_csv(key_path)
     return pl.DataFrame(counts)
 
 

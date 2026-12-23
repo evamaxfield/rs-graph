@@ -1,4 +1,5 @@
-"""The sample rerun: one command line for all nine sources.
+"""Command line for the 1,000-article sample reruns: frame, remote-fetch, enrich, remote-score,
+write-results, teardown.
 
 Run from rs-graph/ with `python -m rs_graph.sources.armm_inferred.run_sample <command>`:
 - `frame`: rebuild each source's sample from its saved scan tables (old sampling rules, seed
@@ -15,22 +16,33 @@ Run state (bucket name, instance IDs) lives in `run-state.json` beside the first
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import random
-import re
 from pathlib import Path
 from typing import Any
 
 import polars as pl
+from dotenv import dotenv_values
 
-from . import annotation_sheet, combine_annotation_sheets, pipeline, remote
+from . import (
+    annotation_sheet,
+    api_cache,
+    aws,
+    combine_annotation_sheets,
+    eartharxiv,
+    enrich,
+    instance,
+    psyarxiv,
+    sources,
+)
+from .chemrxiv import strip_version_suffix as strip_chemrxiv_version
+from .extract import DATA_ROOT
 
 ###############################################################################
 
-SEED = pipeline.DEFAULT_SEED
+SEED = enrich.DEFAULT_SEED
 SAMPLE_SIZE = 1000
-STATE_PATH = pipeline.DATA_ROOT / "rs-graph-armm-inferred-annotation" / "run-state.json"
+STATE_PATH = DATA_ROOT / "rs-graph-armm-inferred-annotation" / "run-state.json"
 # Counts the frames must reproduce (the saved sample stats), where the source has one
 EXPECTED_FRAME_SIZE = {
     "arxiv": 1000,
@@ -63,23 +75,20 @@ OLD_SCORED = {
         "preprint_pk",
     ),
 }
-VERSION_SUFFIX = re.compile(r"_v\d+$")
-
-
-def load_source(name: str) -> pipeline.Source:
-    """Import one source adapter and return its `SOURCE`."""
-    return importlib.import_module(f"{__package__}.{name}").SOURCE
 
 
 def _read(path: str) -> pl.DataFrame:
-    return pl.read_parquet(pipeline.DATA_ROOT / path)
+    """Read one parquet file by its path under the data root."""
+    return pl.read_parquet(DATA_ROOT / path)
 
 
 def _sample(eligible: pl.DataFrame) -> pl.DataFrame:
+    """Draw the sample from the eligible articles, with the fixed seed."""
     return eligible.sample(n=min(SAMPLE_SIZE, len(eligible)), seed=SEED, shuffle=True)
 
 
 def _old_ids(name: str) -> set[str]:
+    """Return the article IDs in the source's old scored table."""
     path, column = OLD_SCORED[name]
     return {str(v) for v in _read(path)[column].unique().to_list()}
 
@@ -142,7 +151,7 @@ def frame_medrxiv() -> pl.DataFrame:
     ).sort("key")
     sampled = _sample(eligible)
     # The saved scan has no object sizes, so ask S3 for each sampled package's size
-    client = remote._s3()
+    client = aws.s3_client()
     sizes = [
         client.head_object(Bucket="medrxiv-src-monthly", Key=key, RequestPayer="requester")[
             "ContentLength"
@@ -172,12 +181,15 @@ def frame_europepmc() -> pl.DataFrame:
 def _osf_frame(
     listing: pl.DataFrame, ids: list[str], id_column: str, guid: str
 ) -> pl.DataFrame:
+    """Build an OSF source's frame (PsyArXiv, SocArXiv) from its saved listing."""
     return (
         listing.filter(pl.col(id_column).is_in(ids))
         .unique(id_column, keep="first", maintain_order=True)
         .select(
             pl.col(guid).alias("article_id"),
-            pl.col("preprint_doi").str.replace(r"_v\d+$", "").alias("source_doi"),
+            pl.col("preprint_doi")
+            .str.replace(psyarxiv.OSF_VERSION_SUFFIX_PATTERN.pattern, "")
+            .alias("source_doi"),
             "preprint_id",
             "primary_file_id",
             "data_links",
@@ -220,24 +232,17 @@ def frame_chemrxiv() -> pl.DataFrame:
 def frame_eartharxiv() -> pl.DataFrame:
     scanned = _read("rs-graph-eartharxiv/outputs/eartharxiv-scanned-preprints.parquet")
     linking = scanned.filter(pl.col("n_github_hits") > 0)
-    path = pipeline.DATA_ROOT / "rs-graph-eartharxiv/cache/api_preprints.json"
+    path = DATA_ROOT / "rs-graph-eartharxiv/cache/api_preprints.json"
     records = {int(r["pk"]): r for r in json.loads(path.read_text())}
-    from . import eartharxiv
-
+    # The scan table's DOI replaces the one in the API record
     rows = [
-        {
-            "article_id": str(pk),
-            "source_doi": doi,
-            "pdf_urls": eartharxiv._pdf_urls(records[pk]),
-            "supplementary_urls": [
-                s.get("url") or "" for s in records[pk].get("supplementary_files") or []
-            ],
-        }
+        {**eartharxiv.article_row(records[pk]), "source_doi": doi}
         for pk, doi in zip(linking["preprint_pk"], linking["preprint_doi"], strict=True)
     ]
     return pl.DataFrame(rows)
 
 
+# How to rebuild each source's sample frame from its saved scan tables
 FRAMES = {
     "pmc": frame_pmc,
     "arxiv": frame_arxiv,
@@ -254,14 +259,14 @@ FRAMES = {
 def make_frames(names: list[str]) -> None:
     """Write each source's frame and report whether it matches the saved sample."""
     for name in names:
-        source = load_source(name)
+        source = sources.SOURCES[name]
         frame = FRAMES[name]().with_columns(pl.col("article_id").cast(pl.String))
         old = _old_ids(name)
         # Old IDs differ in form for three sources, so compare after mapping them
         mapped = {
-            "psyarxiv": {VERSION_SUFFIX.sub("", i) for i in old},
-            "socarxiv": {VERSION_SUFFIX.sub("", i) for i in old},
-            "chemrxiv": {re.sub(r"(?:\.v|-v|/v)\d+$", "", i) for i in old},
+            "psyarxiv": {psyarxiv.strip_osf_version(i) for i in old},
+            "socarxiv": {psyarxiv.strip_osf_version(i) for i in old},
+            "chemrxiv": {strip_chemrxiv_version(i) for i in old},
         }.get(name, old)
         missing = len(mapped - set(frame["article_id"].to_list()))
         no_doi = int(frame["source_doi"].is_null().sum())
@@ -275,7 +280,7 @@ def make_frames(names: list[str]) -> None:
         if path.exists():
             raise FileExistsError(f"Refusing to overwrite {path}")
         frame.write_parquet(path)
-        pipeline._update_summary(
+        enrich.update_summary(
             source,
             frame_articles=len(frame),
             frame_expected=expected,
@@ -301,100 +306,117 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def remote_fetch(names: list[str], label: str = "fetch") -> None:
-    """Launch the fetch instance, wait for it, and download the links and fetch tables."""
+def run_on_instance(
+    mode: str,
+    label: str,
+    names: list[str],
+    uploads: dict[str, Path],
+    requester_pays_objects: list[tuple[str, str]],
+    result_names: list[str],
+    weights: dict[str, str] | None = None,
+) -> str:
+    """Upload, launch one instance, wait for it to finish, and return the run bucket's name.
+
+    `uploads` maps an S3 key to the local file to put there (the instance code is added here),
+    `requester_pays_objects` are (bucket, key) pairs the instance reads from public
+    requester-pays buckets, and `result_names` are the files the instance uploads back to
+    `out/<name>.parquet`. Run state (instance ID, launch time, hours) is saved under `label`.
+    """
     state = _state()
-    bucket = state.get("bucket") or remote.create_bucket()
+    bucket = state.get("bucket") or aws.create_bucket()
     state["bucket"] = bucket
     _save_state(state)
-    s3 = remote._s3()
-    remote.upload_code(bucket, _repo_root())
-    objects = {"code": "code/code.tar"}
-    requester: list[tuple[str, str]] = []
-    for name in names:
-        source = load_source(name)
-        key = f"frames/{name}.parquet"
-        s3.upload_file(str(source.path("frame")), bucket, key)
-        objects[f"frame-{name}"] = key
-        frame = pl.read_parquet(source.path("frame"))
-        if name == "arxiv":
-            requester += [("arxiv", t) for t in frame["tar"].unique().to_list()]
-        elif name in ("biorxiv", "medrxiv"):
-            mecabucket = f"{name}-src-monthly"
-            requester += [(mecabucket, k) for k in frame["meca_key"].to_list()]
-    put_names = [f"{n}-{k}" for n in names for k in ("links", "fetch")]
-    urls_url = remote.make_urls_file(
-        bucket, objects, requester, put_names, key=f"control/urls-{label}.json"
+    s3 = aws.s3_client()
+    aws.upload_code(bucket, _repo_root())
+    for key, local_path in uploads.items():
+        s3.upload_file(str(local_path), bucket, key)
+    object_keys = {"code": "code/code.tar", **{key: key for key in uploads}}
+    urls_url = aws.make_urls_file(
+        bucket,
+        object_keys,
+        requester_pays_objects,
+        result_names,
+        weights,
+        key=f"control/urls-{label}.json",
     )
     log_key = f"out/{label}-log.txt"
-    script = remote.bootstrap_script(
-        "fetch",
+    launch_script = aws.bootstrap_script(
+        mode,
         names,
         bucket,
-        remote.presign(bucket, objects["code"]),
+        aws.presign(bucket, object_keys["code"]),
         urls_url,
-        remote.presign(bucket, log_key, "put_object"),
+        aws.presign(bucket, log_key, "put_object"),
     )
-    instance_id = remote.launch(script, "rsg-newsources-fetch")
+    instance_id = aws.launch(launch_script, f"rsg-newsources-{mode}")
     state[f"{label}_instance"] = instance_id
-    state[f"{label}_launched"] = remote.utc_now()
+    state[f"{label}_launched"] = api_cache.utc_timestamp()
     _save_state(state)
-    print(f"Launched fetch instance {instance_id}")
-    state[f"{label}_hours"] = remote.wait_for_termination(instance_id, bucket, log_key)
+    print(f"Launched {mode} instance {instance_id}")
+    state[f"{label}_hours"] = aws.wait_for_termination(instance_id, bucket, log_key)
     _save_state(state)
+    return bucket
+
+
+def remote_fetch(names: list[str], label: str = "fetch") -> None:
+    """Launch the fetch instance, wait for it, and download the links and fetch tables."""
+    uploads: dict[str, Path] = {}
+    requester_pays_objects: list[tuple[str, str]] = []
     for name in names:
-        source = load_source(name)
-        for kind in ("links", "fetch"):
-            remote.download(bucket, f"out/{name}-{kind}.parquet", source.path(kind))
+        source = sources.SOURCES[name]
+        uploads[f"frames/{name}.parquet"] = source.path("frame")
+        # Sources that read S3 objects directly need a presigned URL for each object they read
+        frame = pl.read_parquet(source.path("frame"))
+        if name == "arxiv":
+            requester_pays_objects += [("arxiv", t) for t in frame["tar"].unique().to_list()]
+        elif name in ("biorxiv", "medrxiv"):
+            meca_bucket = f"{name}-src-monthly"
+            requester_pays_objects += [(meca_bucket, k) for k in frame["meca_key"].to_list()]
+    bucket = run_on_instance(
+        "fetch",
+        label,
+        names,
+        uploads,
+        requester_pays_objects,
+        [f"{n}-{table_name}" for n in names for table_name in ("links", "fetch")],
+    )
+    for name in names:
+        source = sources.SOURCES[name]
+        for table_name in ("links", "fetch"):
+            aws.download_from_bucket(
+                bucket, f"out/{name}-{table_name}.parquet", source.path(table_name)
+            )
     print("Fetch tables downloaded")
 
 
 def remote_score(names: list[str]) -> None:
     """Launch the scoring instance, wait for it, and download the scores."""
-    state = _state()
-    bucket = state["bucket"]
-    s3 = remote._s3()
-    remote.upload_code(bucket, _repo_root())
-    objects = {"code": "code/code.tar"}
-    for name in names:
-        key = f"inputs/{name}.parquet"
-        s3.upload_file(str(load_source(name).path("armm-inputs")), bucket, key)
-        objects[f"inputs-{name}"] = key
-    weights_dir = pipeline.DATA_ROOT / "rs-graph-pmc-github/cache/hf" / remote.ARMM_SNAPSHOT_DIR
+    uploads = {
+        f"inputs/{name}.parquet": sources.SOURCES[name].path("armm-inputs") for name in names
+    }
+    # The ARMM weights come from the local Hugging Face cache; the instance runs offline
+    weights_dir = DATA_ROOT / "rs-graph-pmc-github/cache/hf" / instance.ARMM_SNAPSHOT_DIR
     weights: dict[str, str] = {}
-    for sub in ("snapshots", "refs"):
-        for path in sorted((weights_dir / sub).rglob("*")):
+    s3 = aws.s3_client()
+    bucket_name = _state()["bucket"]
+    for subfolder in ("snapshots", "refs"):
+        for path in sorted((weights_dir / subfolder).rglob("*")):
             if path.is_file():
-                relpath = path.relative_to(weights_dir).as_posix()
-                s3.upload_file(str(path.resolve()), bucket, f"weights/{relpath}")
-                weights[relpath] = f"weights/{relpath}"
-    urls_url = remote.make_urls_file(
-        bucket,
-        objects,
+                relative_path = path.relative_to(weights_dir).as_posix()
+                s3.upload_file(str(path.resolve()), bucket_name, f"weights/{relative_path}")
+                weights[relative_path] = f"weights/{relative_path}"
+    bucket = run_on_instance(
+        "score",
+        "score",
+        names,
+        uploads,
         [],
         [f"{n}-armm-scores" for n in names],
         weights,
-        key="control/urls-score.json",
     )
-    log_key = "out/score-log.txt"
-    script = remote.bootstrap_script(
-        "score",
-        names,
-        bucket,
-        remote.presign(bucket, objects["code"]),
-        urls_url,
-        remote.presign(bucket, log_key, "put_object"),
-    )
-    instance_id = remote.launch(script, "rsg-newsources-score")
-    state["score_instance"] = instance_id
-    state["score_launched"] = remote.utc_now()
-    _save_state(state)
-    print(f"Launched scoring instance {instance_id}")
-    state["score_hours"] = remote.wait_for_termination(instance_id, bucket, log_key)
-    _save_state(state)
     for name in names:
-        remote.download(
-            bucket, f"out/{name}-armm-scores.parquet", load_source(name).path("armm-scores")
+        aws.download_from_bucket(
+            bucket, f"out/{name}-armm-scores.parquet", sources.SOURCES[name].path("armm-scores")
         )
     print("Scores downloaded")
 
@@ -404,10 +426,10 @@ def teardown() -> None:
     state = _state()
     for key in [k for k in state if k.endswith("_instance")]:
         if state.get(key):
-            print(key, state[key], remote.terminate(state[key]))
+            print(key, state[key], aws.terminate(state[key]))
     if state.get("bucket"):
-        print("bucket objects deleted:", remote.delete_bucket(state["bucket"]))
-        state["bucket_deleted"] = remote.utc_now()
+        print("bucket objects deleted:", aws.delete_bucket(state["bucket"]))
+        state["bucket_deleted"] = api_cache.utc_timestamp()
         _save_state(state)
 
 
@@ -477,18 +499,18 @@ def pair_rates(results: pl.DataFrame, n_articles: int) -> dict[str, Any]:
     return out
 
 
-def finish(names: list[str], sheets: bool = True) -> None:
+def write_results_and_sheets(names: list[str], sheets: bool = True) -> None:
     """Write results, agreement and rates per source, then the sheets and the combined sheet."""
     for name in names:
-        source = load_source(name)
-        results = pipeline.finish(source)
+        source = sources.SOURCES[name]
+        results = enrich.merge_armm_scores(source)
         frame = pl.read_parquet(source.path("frame"))
         stats: dict[str, Any] = {
             "status_counts": dict(results["status"].value_counts().iter_rows())
         }
         stats["semantic_scholar_doi_agreement"] = doi_agreement(name, results)
         stats["rates"] = pair_rates(results, len(frame))
-        pipeline._update_summary(source, **stats)
+        enrich.update_summary(source, **stats)
         print(name, json.dumps(stats["rates"]))
         if sheets and name in annotation_sheet.FORWARD_SOURCES:
             counts = annotation_sheet.write_annotation_sheet(
@@ -499,12 +521,12 @@ def finish(names: list[str], sheets: bool = True) -> None:
         combine_annotation_sheets.combine()
 
 
-def finish_published(names: list[str]) -> None:
+def summarize_published_doi_followup(names: list[str]) -> None:
     """Write results with the per-source DOIs and a summary of what the lookups changed."""
     for name in names:
-        source = load_source(name)
-        kind = pipeline.FOLLOW_UP
-        results = pipeline.finish(source, f"enriched-{kind}", f"results-{kind}")
+        source = sources.SOURCES[name]
+        suffix = enrich.PUBLISHED_DOI_SUFFIX
+        results = enrich.merge_armm_scores(source, f"enriched-{suffix}", f"results-{suffix}")
         old = pl.read_parquet(source.path("results"))
         pairs = results.select(
             "article_id",
@@ -544,25 +566,22 @@ def finish_published(names: list[str]) -> None:
             "rates": pair_rates(results, len(pl.read_parquet(source.path("frame")))),
             "status_counts": dict(results["status"].value_counts().iter_rows()),
         }
-        path = source.outputs_dir() / f"{name}-summary-{kind}.json"
+        path = source.outputs_dir() / f"{name}-summary-{suffix}.json"
         path.write_text(json.dumps(stats, indent=1))
         print(name, json.dumps(stats))
 
 
-def apply_published(names: list[str]) -> None:
+def apply_published(names: list[str], semantic_scholar_api_key: str | None) -> None:
     """Run each source's published-DOI lookups and redo the RS-Graph check."""
-    from dotenv import dotenv_values
-
-    api_key = dotenv_values(".env").get("SEMANTIC_SCHOLAR_API_KEY")
     for name in names:
-        pipeline.apply_published_dois(load_source(name), api_key)
+        enrich.apply_published_dois(sources.SOURCES[name], semantic_scholar_api_key)
 
 
 def sheets_published() -> None:
     """Write `-v2` sheets that swap out pairs now found in RS-Graph, then the combined one."""
     for name in annotation_sheet.FORWARD_SOURCES:
-        source = load_source(name)
-        results = pl.read_parquet(source.path(f"results-{pipeline.FOLLOW_UP}"))
+        source = sources.SOURCES[name]
+        results = pl.read_parquet(source.path(f"results-{enrich.PUBLISHED_DOI_SUFFIX}"))
         counts = annotation_sheet.redraw_sheet(
             results, name, annotation_sheet.review_dir(source.data_folder)
         )
@@ -587,33 +606,35 @@ def main() -> None:
             "sheets-published",
         ],
     )
-    parser.add_argument("--source", nargs="+", default=list(pipeline.SOURCE_NAMES))
+    parser.add_argument("--source", nargs="+", default=list(sources.SOURCES))
     parser.add_argument("--label", default="fetch")
     parser.add_argument("--github-tokens", default=".github-tokens.yml")
     parser.add_argument("--open-alex-tokens", default=".open-alex-tokens.yml")
     args = parser.parse_args()
     random.seed(SEED)
+    # The Semantic Scholar key lives in .env, which is read once here
+    semantic_scholar_api_key = dotenv_values(".env").get("SEMANTIC_SCHOLAR_API_KEY")
 
     if args.command == "frame":
         make_frames(args.source)
     elif args.command == "remote-fetch":
         remote_fetch(args.source, args.label)
     elif args.command == "enrich":
-        from dotenv import dotenv_values
-
-        api_key = dotenv_values(".env").get("SEMANTIC_SCHOLAR_API_KEY")
         for name in args.source:
-            pipeline.enrich(
-                load_source(name), args.github_tokens, args.open_alex_tokens, api_key
+            enrich.enrich(
+                sources.SOURCES[name],
+                args.github_tokens,
+                args.open_alex_tokens,
+                semantic_scholar_api_key,
             )
     elif args.command == "remote-score":
         remote_score(args.source)
     elif args.command == "finish":
-        finish(args.source)
+        write_results_and_sheets(args.source)
     elif args.command == "published-doi":
-        apply_published(args.source)
+        apply_published(args.source, semantic_scholar_api_key)
     elif args.command == "finish-published":
-        finish_published(args.source)
+        summarize_published_doi_followup(args.source)
     elif args.command == "sheets-published":
         sheets_published()
     else:

@@ -116,44 +116,47 @@ def match_devs_and_researchers(
         )
 
 
+def article_and_repository_details(
+    open_alex_models: types.OpenAlexResultModels,
+    github_models: types.GitHubResultModels,
+) -> tuple[binary_article_repo_em.ArticleDetails, binary_article_repo_em.RepositoryDetails]:
+    """Build the two inputs the article-repository matching model reads for one pair."""
+    document = open_alex_models.document_model
+    repository = github_models.repository_model
+    readme = github_models.repository_readme_model
+
+    article_details = binary_article_repo_em.ArticleDetails(
+        title=document.title,
+        doi=document.doi,
+        publication_date=document.publication_date,
+        abstract_content=open_alex_models.document_abstract_model.content,
+    )
+    repository_details = binary_article_repo_em.RepositoryDetails(
+        owner=repository.owner,
+        name=repository.name,
+        description=repository.description,
+        primary_language=repository.primary_language,
+        is_fork=repository.is_fork,
+        creation_datetime=repository.creation_datetime,
+        last_pushed_datetime=repository.last_pushed_datetime,
+        stargazers_count=repository.stargazers_count,
+        forks_count=repository.forks_count,
+        open_issues_count=repository.open_issues_count,
+        commits_count=repository.commits_count,
+        size_kb=repository.size_kb,
+        topics=repository.topics.split(";") if repository.topics else [],
+        readme_content=readme.content if readme else None,
+    )
+    return article_details, repository_details
+
+
 def _prep_for_article_repository_matching(
     unchecked_possible_pair: types.UncheckedPossibleAuthorArticleAndDeveloperRepositoryPair,
 ) -> types.AuthorArticleAndDeveloperRepositoryPairPreppedForMatching | types.ErrorResult:
     try:
-        # Create article details
-        article_details = binary_article_repo_em.ArticleDetails(
-            title=unchecked_possible_pair.author_article.open_alex_results_models.document_model.title,
-            doi=unchecked_possible_pair.author_article.open_alex_results_models.document_model.doi,
-            publication_date=unchecked_possible_pair.author_article.open_alex_results_models.document_model.publication_date,
-            abstract_content=unchecked_possible_pair.author_article.open_alex_results_models.document_abstract_model.content,
-        )
-
-        # Create repository details
-        repository_details = binary_article_repo_em.RepositoryDetails(
-            owner=unchecked_possible_pair.developer_repository.github_result_models.repository_model.owner,
-            name=unchecked_possible_pair.developer_repository.github_result_models.repository_model.name,
-            description=unchecked_possible_pair.developer_repository.github_result_models.repository_model.description,
-            primary_language=unchecked_possible_pair.developer_repository.github_result_models.repository_model.primary_language,
-            is_fork=unchecked_possible_pair.developer_repository.github_result_models.repository_model.is_fork,
-            creation_datetime=unchecked_possible_pair.developer_repository.github_result_models.repository_model.creation_datetime,
-            last_pushed_datetime=unchecked_possible_pair.developer_repository.github_result_models.repository_model.last_pushed_datetime,
-            stargazers_count=unchecked_possible_pair.developer_repository.github_result_models.repository_model.stargazers_count,
-            forks_count=unchecked_possible_pair.developer_repository.github_result_models.repository_model.forks_count,
-            open_issues_count=unchecked_possible_pair.developer_repository.github_result_models.repository_model.open_issues_count,
-            commits_count=unchecked_possible_pair.developer_repository.github_result_models.repository_model.commits_count,
-            size_kb=unchecked_possible_pair.developer_repository.github_result_models.repository_model.size_kb,
-            topics=(
-                unchecked_possible_pair.developer_repository.github_result_models.repository_model.topics.split(
-                    ";"
-                )
-                if unchecked_possible_pair.developer_repository.github_result_models.repository_model.topics  # noqa: E501
-                else []
-            ),
-            readme_content=(
-                unchecked_possible_pair.developer_repository.github_result_models.repository_readme_model.content
-                if unchecked_possible_pair.developer_repository.github_result_models.repository_readme_model  # noqa: E501
-                else None
-            ),
+        article_details, repository_details = article_and_repository_details(
+            unchecked_possible_pair.author_article.open_alex_results_models,
+            unchecked_possible_pair.developer_repository.github_result_models,
         )
 
         return types.AuthorArticleAndDeveloperRepositoryPairPreppedForMatching(

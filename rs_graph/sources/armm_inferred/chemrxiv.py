@@ -1,6 +1,9 @@
 """ChemRxiv: the abstract of each preprint, from Crossref (the PDFs sit behind Cloudflare).
 
-Rows say `text_scope = abstract`, so counts are a floor. Outputs and run scripts live in
+ChemRxiv's PDFs sit behind Cloudflare, so only abstracts are read, and rows say
+`text_scope = abstract`: the counts are a floor. The list of preprints and the abstracts come
+from Crossref's records under the ChemRxiv DOI prefix, and the published DOI is Crossref's
+`is-preprint-of` relation. Outputs and run scripts live in
 research/rs-graph-chemrxiv/.
 """
 
@@ -13,7 +16,9 @@ from typing import Any
 
 import polars as pl
 
-from . import documents, pipeline
+from . import api_cache, documents, extract, http_fetch
+from .api_cache import LookupResult
+from .http_fetch import ObjectUrls
 
 ###############################################################################
 
@@ -24,12 +29,17 @@ VERSION_SUFFIX_PATTERN = re.compile(r"(?:\.v|-v|/v)(\d+)$")
 JATS_TAG_PATTERN = re.compile(r"<[^>]+>")
 
 
+def strip_version_suffix(doi: str) -> str:
+    """Return a ChemRxiv DOI without its version, which is written `.v2`, `-v2` or `/v2`."""
+    return VERSION_SUFFIX_PATTERN.sub("", doi)
+
+
 def list_articles(cache_dir: Path) -> pl.DataFrame:
     """Page through the Crossref records under the ChemRxiv prefix; keep each latest version."""
     rows: list[dict[str, Any]] = []
     cursor = "*"
     while True:
-        response = documents.http_get(
+        response = http_fetch.get_with_retries(
             CROSSREF_URL,
             {"rows": CROSSREF_ROWS, "select": "DOI,abstract", "cursor": cursor},
         )
@@ -60,7 +70,7 @@ def list_articles(cache_dir: Path) -> pl.DataFrame:
     )
 
 
-def fetch(row: dict[str, Any], reader: documents.Reader) -> bytes | None:
+def fetch(row: dict[str, Any], object_urls: ObjectUrls) -> bytes | None:
     """Return the abstract held in the frame as the document."""
     return row["abstract"].encode() if row.get("abstract") else None
 
@@ -71,14 +81,19 @@ def read(row: dict[str, Any], data: bytes | None) -> documents.Paper | None:
 
 
 def _crossref_relation(base_doi: str) -> dict[str, Any]:
-    """Return the first Crossref record under this preprint's DOI forms that names a journal."""
+    """Return the first Crossref record under this preprint's DOI forms that names a journal.
+
+    Crossref files the relation under one of the preprint's versioned DOIs, and the spelling
+    varies, so the bare DOI and nine versioned spellings (v1 to v3 with `.`, `-` or `/`) are
+    tried.
+    """
     candidates = [
         base_doi,
         *[f"{base_doi}{s}{v}" for s in (".v", "-v", "/v") for v in (1, 2, 3)],
     ]
     record: dict[str, Any] = {}
     for doi in candidates:
-        response = documents.http_get(f"https://api.crossref.org/works/{doi}")
+        response = http_fetch.get_with_retries(f"https://api.crossref.org/works/{doi}")
         if response is None:
             continue
         message = response.json()["message"]
@@ -93,8 +108,8 @@ def published_dois(
 ) -> dict[str, str | None]:
     """Read the `is-preprint-of` relation Crossref records for each preprint."""
 
-    def one(row: dict[str, Any]) -> tuple[bool, str | None]:
-        ok, data = documents.cached_lookup(
+    def lookup_published_doi(row: dict[str, Any]) -> LookupResult:
+        ok, data = api_cache.cached_api_call(
             "crossref_relation",
             row["source_doi"],
             cache / "published_doi" / "crossref_relation",
@@ -102,14 +117,16 @@ def published_dois(
             responses,
         )
         if not ok:
-            return False, None
+            return LookupResult(False)
         related = (data.get("relation") or {}).get("is-preprint-of") or []
-        return True, documents.clean_doi(related[0].get("id")) if related else None
+        return LookupResult(
+            True, documents.clean_doi(related[0].get("id")) if related else None
+        )
 
-    return documents.run_lookups(rows, one, 4, "Crossref published DOIs")
+    return api_cache.run_lookups(rows, lookup_published_doi, 4, "Crossref published DOIs")
 
 
-SOURCE = pipeline.Source(
+SOURCE = extract.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-chemrxiv",
     article_url="https://doi.org/{article_id}",
