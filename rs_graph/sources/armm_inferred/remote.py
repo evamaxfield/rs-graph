@@ -120,17 +120,18 @@ def fetch_all(sources: list[str], workdir: str, urls_path: str, bucket: str) -> 
 
 def score(sources: list[str], workdir: str, urls_path: str, bucket: str) -> None:
     """Load the ARMM from presigned weights and score every source's input texts."""
+    work = Path(workdir)
+    # Hugging Face reads these when it is imported, so they are set before the imports
+    os.environ.update(HF_HOME=str(work / "hf"), HF_HUB_OFFLINE="1")
     import polars as pl
     import torch
     from tqdm import tqdm
     from transformers import pipeline as hf_pipeline
 
     urls = _urls(urls_path)
-    work = Path(workdir)
     hub = work / "hf" / "hub" / ARMM_SNAPSHOT_DIR
     for relpath, url in urls["weights"].items():
         _get_file(url, hub / relpath)
-    os.environ.update(HF_HOME=str(work / "hf"), HF_HUB_OFFLINE="1")
     classifier = hf_pipeline(
         "text-classification",
         model=ARMM_MODEL,
