@@ -38,8 +38,8 @@ def combine(out_dir: Path = OUT_DIR, seed: int = pipeline.DEFAULT_SEED) -> pl.Da
             folder = annotation_sheet.review_dir("rs-graph-pmc-github")
         stem = f"eva-annotation-{source}-armm-inferred-50"
         sheet = pl.read_csv(folder / f"{stem}.csv", infer_schema=False)
-        key = pl.read_csv(
-            folder / f"{stem}-key.csv", schema_overrides={"armm_confidence": pl.Float64}
+        key = pl.read_csv(folder / f"{stem}-key.csv", infer_schema=False).with_columns(
+            pl.col("armm_confidence").cast(pl.Float64)
         )
         assert sheet.columns == annotation_sheet.SHEET_COLUMNS, source
         assert key.columns == annotation_sheet.KEY_COLUMNS, source

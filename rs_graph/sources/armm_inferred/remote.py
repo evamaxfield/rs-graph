@@ -379,8 +379,15 @@ def wait_for_termination(
 
 def terminate(instance_id: str) -> str:
     """Terminate an instance (a no-op when it is gone) and return its confirmed state."""
+    from botocore.exceptions import ClientError
+
     ec2 = _ec2()
-    ec2.terminate_instances(InstanceIds=[instance_id])
+    try:
+        ec2.terminate_instances(InstanceIds=[instance_id])
+    except ClientError as error:
+        if "InvalidInstanceID.NotFound" not in str(error):
+            raise
+        return "gone"
     for _ in range(30):
         state = instance_state(instance_id)
         if state == "terminated":

@@ -422,13 +422,14 @@ def doi_agreement(name: str, results: pl.DataFrame) -> dict[str, Any]:
     if "primary_doi" in old.columns:
         old_primary = pl.col("primary_doi")
     else:
+        base = pl.col("doi") if "doi" in old.columns else pl.col("preprint_doi")
         published = "published_doi" if "published_doi" in old.columns else None
         old_primary = (
-            pl.when(pl.col(published).is_not_null() & (pl.col(published) != pl.col("doi")))
+            pl.when(pl.col(published).is_not_null() & (pl.col(published) != base))
             .then(pl.col(published))
-            .otherwise(pl.col("doi"))
+            .otherwise(base)
             if published
-            else pl.col("doi")
+            else base
         )
     key = pl.col(column).cast(pl.String)
     if name in ("psyarxiv", "socarxiv"):
