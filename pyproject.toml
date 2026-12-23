@@ -42,6 +42,7 @@ dev = [
   "ipython",
   "jupyterlab",
   "alembic[tz]>=1,<2",
+  "pytest>=8,<10",
 ]
 modeling = [
   "ipython",
