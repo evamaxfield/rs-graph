@@ -58,5 +58,44 @@ def combine(out_dir: Path = OUT_DIR, seed: int = pipeline.DEFAULT_SEED) -> pl.Da
     return sheet_all
 
 
+def combine_v2(out_dir: Path = OUT_DIR) -> int:
+    """Write the combined `-v2` sheet and key; return how many rows differ from the first one.
+
+    Each per-source `-v2` sheet keeps its rows in the old sheet's order, so a replaced pair
+    takes the place of the pair it replaces in the combined order. Nothing is overwritten.
+    """
+    sheet_path = out_dir / SHEET_NAME.replace(".csv", "-v2.csv")
+    key_path = out_dir / KEY_NAME.replace(".csv", "-v2.csv")
+    if sheet_path.exists() or key_path.exists():
+        raise FileExistsError(f"Refusing to overwrite {sheet_path} or {key_path}")
+    old_sheet = pl.read_csv(out_dir / SHEET_NAME, infer_schema=False)
+    old_key = pl.read_csv(out_dir / KEY_NAME, infer_schema=False)
+    new_sheets: dict[str, dict[str, str]] = {}
+    new_keys: dict[str, dict[str, str]] = {}
+    for source in annotation_sheet.FORWARD_SOURCES:
+        folder = annotation_sheet.review_dir(
+            "rs-graph-pmc-github" if source == "pmc" else f"rs-graph-{source}"
+        )
+        stem = f"eva-annotation-{source}-armm-inferred-50"
+        olds = pl.read_csv(folder / f"{stem}.csv", infer_schema=False)["example_id"].to_list()
+        news = pl.read_csv(folder / f"{stem}-v2.csv", infer_schema=False).to_dicts()
+        new_keys_rows = pl.read_csv(
+            folder / f"{stem}-v2-key.csv", infer_schema=False
+        ).to_dicts()
+        for old_id, row, key in zip(olds, news, new_keys_rows, strict=True):
+            new_sheets[old_id], new_keys[old_id] = row, key
+    ids = old_sheet["example_id"].to_list()
+    sheet = pl.DataFrame([new_sheets[i] for i in ids], infer_schema_length=None)
+    key = pl.DataFrame([new_keys[i] for i in ids], infer_schema_length=None)
+    assert (
+        sheet.columns == annotation_sheet.SHEET_COLUMNS
+        and sheet["example_id"].is_unique().all()
+    )
+    sheet.write_csv(sheet_path)
+    key.write_csv(key_path)
+    assert old_key.height == key.height
+    return int((sheet["example_id"] != old_sheet["example_id"]).sum())
+
+
 if __name__ == "__main__":
     combine()

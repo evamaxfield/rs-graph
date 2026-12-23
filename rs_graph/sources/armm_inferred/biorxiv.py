@@ -62,6 +62,45 @@ def read(row: dict[str, Any], data: bytes | None) -> documents.Paper | None:
     return documents.read_jats(data) if data else None
 
 
+API_URL = "https://api.biorxiv.org/details"
+
+
+def published_dois_for(server: str) -> Any:
+    """Return a lookup of the published DOI the bioRxiv-family API records for each preprint."""
+
+    def lookup(
+        rows: list[dict[str, Any]], cache: Path, responses: list[dict[str, Any]]
+    ) -> dict[str, str | None]:
+        def get(doi: str) -> Any:
+            response = documents.thread_session().get(
+                f"{API_URL}/{server}/{doi}", timeout=documents.HTTP_TIMEOUT_SECONDS
+            )
+            response.raise_for_status()
+            return response.json()
+
+        def one(row: dict[str, Any]) -> tuple[bool, str | None]:
+            doi = row["source_doi"]
+            ok, data = documents.cached_lookup(
+                f"{server}_api",
+                doi,
+                cache / "published_doi" / f"{server}_api",
+                lambda: get(doi),
+                responses,
+            )
+            if not ok:
+                return False, None
+            found = [
+                r.get("published")
+                for r in (data or {}).get("collection") or []
+                if r.get("published") not in (None, "", "NA")
+            ]
+            return True, documents.clean_doi(found[-1]) if found else None
+
+        return documents.run_lookups(rows, one, 4, f"{server} API published DOIs")
+
+    return lookup
+
+
 SOURCE = pipeline.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-biorxiv",
@@ -70,4 +109,5 @@ SOURCE = pipeline.Source(
     fetch=fetch,
     read=read,
     workers=32,
+    published_dois=published_dois_for(SOURCE_NAME),
 )

@@ -12,13 +12,17 @@ from __future__ import annotations
 import gzip
 import importlib
 import io
+import json
 import re
 import tarfile
 import threading
 import time
 import unicodedata
 import zipfile
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -156,6 +160,136 @@ class RateLimiter:
             self.next_at = max(self.next_at, time.monotonic() + seconds)
 
 
+###############################################################################
+# Per-source published-DOI lookups: raw responses kept on disk and in the response table
+
+RESPONSE_ERRORS = (requests.RequestException, RuntimeError, ValueError, etree.XMLSyntaxError)
+
+
+def response_row(
+    api: str,
+    key: str,
+    ok: bool,
+    error: str | None,
+    retrieved_at: str,
+    response: Any,
+) -> dict[str, Any]:
+    """Return one row of the API-response table."""
+    return {
+        "api": api,
+        "key": key,
+        "ok": ok,
+        "error": error,
+        "retrieved_at": retrieved_at,
+        "response_json": json.dumps(response) if response is not None else None,
+    }
+
+
+def cached_lookup(
+    api: str,
+    key: str,
+    folder: Path,
+    fetch: Callable[[], Any],
+    responses: list[dict[str, Any]],
+) -> tuple[bool, Any]:
+    """Return (ok, raw response) from the on-disk copy or `fetch()`; errors are never cached."""
+    path = folder / f"{safe_name(key)}.json"
+    if path.exists():
+        retrieved = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(
+            timespec="seconds"
+        )
+        data = json.loads(path.read_text())
+        responses.append(response_row(api, key, True, None, retrieved, data))
+        return True, data
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    try:
+        data = fetch()
+    except RESPONSE_ERRORS as error:
+        responses.append(response_row(api, key, False, str(error)[:300], now, None))
+        return False, None
+    write_atomic(path, json.dumps(data).encode())
+    responses.append(response_row(api, key, True, None, now, data))
+    return True, data
+
+
+def run_lookups(
+    rows: list[dict[str, Any]],
+    one: Callable[[dict[str, Any]], tuple[bool, str | None]],
+    workers: int,
+    desc: str,
+) -> dict[str, str | None]:
+    """Run `one(row) -> (ok, published DOI)` over rows; keep only the rows that succeeded."""
+    from tqdm import tqdm
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        results = list(tqdm(executor.map(one, rows), total=len(rows), desc=desc))
+    return {row["article_id"]: doi for row, (ok, doi) in zip(rows, results, strict=True) if ok}
+
+
+def osf_published_dois(
+    rows: list[dict[str, Any]],
+    cache: Path,
+    responses: list[dict[str, Any]],
+    provider: str,
+) -> dict[str, str | None]:
+    """Return each OSF preprint's published (article) DOI, fetching 50 records a request."""
+    limiter = RateLimiter(1)
+    folder = cache / "published_doi" / f"osf_{provider}"
+    ids = sorted({r["article_id"] for r in rows})
+    todo = [i for i in ids if not (folder / f"{safe_name(i)}.json").exists()]
+    records: dict[str, dict[str, Any] | None] = {}
+    for start in range(0, len(todo), OSF_BATCH):
+        batch = todo[start : start + OSF_BATCH]
+        try:
+            page = osf_get_json(
+                "https://api.osf.io/v2/preprints/",
+                limiter,
+                {"filter[id]": ",".join(batch), "page[size]": 100},
+            )
+        except RESPONSE_ERRORS as error:
+            now = datetime.now(UTC).isoformat(timespec="seconds")
+            responses.extend(
+                response_row(f"osf_{provider}", i, False, str(error)[:300], now, None)
+                for i in batch
+            )
+            continue
+        latest: dict[str, dict[str, Any]] = {}
+        for record in page.get("data", []):
+            guid, _, version = record["id"].partition("_v")
+            if guid not in latest or int(version or 0) > int(
+                latest[guid]["id"].partition("_v")[2] or 0
+            ):
+                latest[guid] = record
+        records.update({i: latest.get(i) for i in batch})
+    result: dict[str, str | None] = {}
+    for guid in ids:
+        if guid in todo and guid not in records:
+            continue
+        ok, data = cached_lookup(
+            f"osf_{provider}", guid, folder, lambda guid=guid: records[guid], responses
+        )
+        if ok:
+            result[guid] = clean_doi(((data or {}).get("attributes") or {}).get("doi"))
+    return result
+
+
+def jats_published_article_refs(xml: bytes) -> list[tuple[str, str]]:
+    """Return (id type, id) for each published-article link in a JATS preprint record."""
+    if b"published-article" not in xml:
+        return []
+    refs: list[tuple[str, str]] = []
+    for el in etree.fromstring(xml, parser=etree.XMLParser(recover=True)).iter():
+        if not isinstance(el.tag, str) or etree.QName(el).localname != "related-article":
+            continue
+        if el.get("related-article-type") != "published-article":
+            continue
+        href = next((v for k, v in el.attrib.items() if k.endswith("href")), None)
+        if href:
+            refs.append(((el.get("ext-link-type") or "").lower(), href.strip()))
+    return refs
+
+
+OSF_BATCH = 50
 OSF_DOWNLOAD = "https://osf.io/download/{file_id}/"
 OSF_FILES = "https://files.osf.io/v1/resources/{preprint_id}/providers/osfstorage/{file_id}"
 OSF_TIMEOUT_SECONDS = 120

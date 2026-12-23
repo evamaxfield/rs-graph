@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import tarfile
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -107,6 +108,71 @@ def iter_papers(
             yield from future.result()
 
 
+ARXIV_API_URL = "https://export.arxiv.org/api/query"
+ARXIV_API_BATCH = 100
+ARXIV_API_DELAY_SECONDS = 3
+ARXIV_API_RETRIES = 4
+ARXIV_API_BACKOFF_SECONDS = 30
+ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+
+
+def _arxiv_api_entries(batch: list[str]) -> dict[str, str]:
+    """Return each ID's raw Atom entry (an empty string when arXiv has none)."""
+    for attempt in range(1, ARXIV_API_RETRIES + 1):
+        response = documents.thread_session().get(
+            ARXIV_API_URL,
+            params={"id_list": ",".join(batch), "max_results": len(batch)},
+            timeout=documents.HTTP_TIMEOUT_SECONDS,
+        )
+        if response.status_code != 429 or attempt == ARXIV_API_RETRIES:
+            break
+        time.sleep(ARXIV_API_BACKOFF_SECONDS * attempt)
+    response.raise_for_status()
+    found = dict.fromkeys(batch, "")
+    for entry in ET.fromstring(response.content).findall("atom:entry", ATOM_NS):
+        entry_id = (entry.findtext("atom:id", "", ATOM_NS) or "").split("/abs/")[-1]
+        found[re.sub(r"v\d+$", "", entry_id)] = ET.tostring(entry, encoding="unicode")
+    return found
+
+
+def published_dois(
+    rows: list[dict[str, Any]], cache: Path, responses: list[dict[str, Any]]
+) -> dict[str, str | None]:
+    """Look up the journal DOI arXiv records for each paper, a batch of IDs per request."""
+    folder = cache / "published_doi" / "arxiv_api"
+    ids = sorted({r["article_id"] for r in rows})
+    result: dict[str, str | None] = {}
+    todo = [i for i in ids if not (folder / f"{documents.safe_name(i)}.json").exists()]
+    entries: dict[str, str] = {}
+    for start in range(0, len(todo), ARXIV_API_BATCH):
+        batch = todo[start : start + ARXIV_API_BATCH]
+        try:
+            entries.update(_arxiv_api_entries(batch))
+        except documents.RESPONSE_ERRORS as error:
+            responses.extend(
+                documents.response_row("arxiv_api", i, False, str(error)[:300], "", None)
+                for i in batch
+            )
+        time.sleep(ARXIV_API_DELAY_SECONDS)
+    for arxiv_id in ids:
+        if arxiv_id in todo and arxiv_id not in entries:
+            continue
+        ok, data = documents.cached_lookup(
+            "arxiv_api",
+            arxiv_id,
+            folder,
+            lambda arxiv_id=arxiv_id: {"entry": entries[arxiv_id]},
+            responses,
+        )
+        if not ok:
+            continue
+        doi = None
+        if data["entry"]:
+            doi = ET.fromstring(data["entry"]).findtext("arxiv:doi", None, ATOM_NS)
+        result[arxiv_id] = documents.clean_doi(doi)
+    return result
+
+
 SOURCE = pipeline.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-arxiv",
@@ -114,4 +180,5 @@ SOURCE = pipeline.Source(
     list_articles=list_articles,
     iter_papers=iter_papers,
     workers=12,
+    published_dois=published_dois,
 )

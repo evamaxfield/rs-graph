@@ -110,6 +110,12 @@ class Source:
     iter_papers: (
         Callable[[list[dict[str, Any]], documents.Reader, int], Iterator[PaperResult]] | None
     ) = None
+    # Optional per-source published-DOI lookup, preferred over Semantic Scholar:
+    # (frame rows, armm-inferred cache folder, response rows to append) -> {article_id: DOI}
+    published_dois: (
+        Callable[[list[dict[str, Any]], Path, list[dict[str, Any]]], dict[str, str | None]]
+        | None
+    ) = None
 
     def outputs_dir(self) -> Path:
         """Return the folder this source's round-3 files go in."""
@@ -376,31 +382,56 @@ def semantic_scholar_external_ids(
 
 
 def add_dois(
-    pairs: pl.DataFrame, external_ids: dict[str, dict[str, Any] | None]
+    pairs: pl.DataFrame,
+    external_ids: dict[str, dict[str, Any] | None],
+    published: dict[str, str | None] | None = None,
 ) -> pl.DataFrame:
-    """Add primary_doi (Semantic Scholar's DOI, else the source's) and alternate_doi."""
+    """Add primary_doi, alternate_doi and where the primary DOI came from.
+
+    The primary DOI is the source's own published-DOI lookup when it finds a different DOI,
+    else Semantic Scholar's DOI, else the source DOI. The alternate is the source DOI.
+    """
+    published = published or {}
     rows = []
-    for source_doi in pairs["source_doi"].unique().to_list():
+    for article_id, source_doi in pairs.select("article_id", "source_doi").unique().iter_rows():
         ids = external_ids.get(source_doi)
-        resolved = documents.clean_doi(ids.get("DOI")) if ids else None
-        primary = resolved or source_doi
+        semantic = documents.clean_doi(ids.get("DOI")) if ids else None
+        lookup = documents.clean_doi(published.get(article_id))
+        if lookup and lookup != source_doi:
+            primary, origin = lookup, "source_lookup"
+        elif semantic and semantic != source_doi:
+            primary, origin = semantic, "semantic_scholar"
+        else:
+            primary, origin = source_doi, "source_doi"
         rows.append(
             {
+                "article_id": article_id,
                 "source_doi": source_doi,
                 "primary_doi": primary,
                 "alternate_doi": source_doi if primary != source_doi else None,
+                "doi_source": origin,
+                "published_doi": lookup,
+                "published_doi_lookup_ok": article_id in published,
+                "semantic_scholar_doi": semantic,
                 "semantic_scholar_ok": source_doi in external_ids,
                 "semantic_scholar_found": ids is not None,
             }
         )
     schema = {
+        "article_id": pl.String,
         "source_doi": pl.String,
         "primary_doi": pl.String,
         "alternate_doi": pl.String,
+        "doi_source": pl.String,
+        "published_doi": pl.String,
+        "published_doi_lookup_ok": pl.Boolean,
+        "semantic_scholar_doi": pl.String,
         "semantic_scholar_ok": pl.Boolean,
         "semantic_scholar_found": pl.Boolean,
     }
-    return pairs.join(pl.DataFrame(rows, schema=schema), on="source_doi", how="left")
+    return pairs.join(
+        pl.DataFrame(rows, schema=schema), on=["article_id", "source_doi"], how="left"
+    )
 
 
 @functools.cache
@@ -420,8 +451,8 @@ def _normalized_doi(doi: pl.Expr) -> pl.Expr:
 
 
 def flag_in_rs_graph(pairs: pl.DataFrame) -> pl.DataFrame:
-    """Add `in_rs_graph`: the pair's repository is linked to a document with its primary or
-    alternate DOI, in the document or document_alternate_doi tables.
+    """Add `in_rs_graph`: the repository is linked to a document with the pair's primary,
+    alternate or Semantic Scholar DOI, in the document or document_alternate_doi tables.
     """
     documents_table = load_rs_graph_table("document").select(
         pl.col("id").alias("document_id"), "doi"
@@ -442,19 +473,24 @@ def flag_in_rs_graph(pairs: pl.DataFrame) -> pl.DataFrame:
         .with_columns(pl.lit(True).alias("_hit"))
     )
     flagged = pairs
-    for doi_column in ("primary_doi", "alternate_doi"):
+    doi_columns = [
+        c
+        for c in ("primary_doi", "alternate_doi", "semantic_scholar_doi")
+        if c in pairs.columns
+    ]
+    for doi_column in doi_columns:
         flagged = (
             flagged.with_columns(_normalized_doi(pl.col(doi_column)).alias("_doi"))
             .join(existing, on=["_doi", "repo_identifier"], how="left")
             .rename({"_hit": f"_hit_{doi_column}"})
             .drop("_doi")
         )
+    hit_columns = [f"_hit_{c}" for c in doi_columns]
     return flagged.with_columns(
-        (
-            pl.col("_hit_primary_doi").fill_null(False)
-            | pl.col("_hit_alternate_doi").fill_null(False)
-        ).alias("in_rs_graph")
-    ).drop("_hit_primary_doi", "_hit_alternate_doi")
+        pl.any_horizontal(*[pl.col(c).fill_null(False) for c in hit_columns]).alias(
+            "in_rs_graph"
+        )
+    ).drop(hit_columns)
 
 
 ###############################################################################
@@ -717,6 +753,17 @@ def _update_summary(source: Source, **counts: Any) -> None:
     path.write_text(json.dumps(summary, indent=1))
 
 
+def lookup_published_dois(
+    source: Source, frame: pl.DataFrame, pairs: pl.DataFrame, responses: list[dict[str, Any]]
+) -> dict[str, str | None]:
+    """Run the source's published-DOI hook over the articles that have pairs."""
+    if source.published_dois is None:
+        return {}
+    wanted = set(pairs["article_id"].to_list())
+    rows = [r for r in frame.to_dicts() if r["article_id"] in wanted]
+    return source.published_dois(rows, source.cache_dir(), responses)
+
+
 def enrich(
     source: Source,
     github_tokens_file: str = ".github-tokens.yml",
@@ -748,7 +795,8 @@ def enrich(
         semantic_scholar_api_key,
         responses,
     )
-    pairs = flag_in_rs_graph(add_dois(pairs, external_ids))
+    published = lookup_published_dois(source, frame, pairs, responses)
+    pairs = flag_in_rs_graph(add_dois(pairs, external_ids, published))
     todo = pairs.filter(~pl.col("in_rs_graph") & pl.col("semantic_scholar_ok"))
 
     dois = sorted(
@@ -846,11 +894,13 @@ def enrich(
     return enriched
 
 
-def finish(source: Source) -> pl.DataFrame:
+def finish(
+    source: Source, enriched_kind: str = "enriched", results_kind: str = "results"
+) -> pl.DataFrame:
     """Merge the ARMM scores into the enriched pairs and write the results table."""
     from sci_soft_models import binary_article_repo_em
 
-    enriched = pl.read_parquet(source.path("enriched"))
+    enriched = pl.read_parquet(source.path(enriched_kind))
     scores = pl.read_parquet(source.path("armm-scores")).select(
         "pair_id", pl.col("label").alias("armm_label"), pl.col("score")
     )
@@ -891,6 +941,11 @@ def finish(source: Source) -> pl.DataFrame:
             "source_doi",
             "primary_doi",
             "alternate_doi",
+            *[
+                c
+                for c in ("doi_source", "published_doi", "semantic_scholar_doi")
+                if c in enriched.columns
+            ],
             "article_url",
             "text_scope",
             "repo_owner",
@@ -917,7 +972,9 @@ def finish(source: Source) -> pl.DataFrame:
             "pass_09994",
         )
     )
-    results.write_parquet(source.path("results"))
+    results.write_parquet(source.path(results_kind))
+    if results_kind != "results":
+        return results
     _update_summary(
         source,
         scored=int((results["status"] == "scored").sum()),
@@ -925,3 +982,72 @@ def finish(source: Source) -> pl.DataFrame:
         pass_09994=int(results["pass_09994"].sum()),
     )
     return results
+
+
+###############################################################################
+# Follow-up: per-source published DOIs applied to the existing round-3 enriched pairs
+
+FOLLOW_UP = "published-doi"
+
+
+def apply_published_dois(
+    source: Source, semantic_scholar_api_key: str | None = None
+) -> pl.DataFrame:
+    """Re-resolve DOIs with the source's lookup, redo the RS-Graph check, write new files.
+
+    Reads the round-3 enriched table and writes `enriched-published-doi` and
+    `api-responses-published-doi` beside it; no paper is fetched and nothing is rescored.
+    """
+    enriched = pl.read_parquet(source.path("enriched"))
+    frame = pl.read_parquet(source.path("frame"))
+    frame = frame.join(
+        enriched.select("article_id", "source_doi").unique("article_id"),
+        on="article_id",
+        how="left",
+        suffix="_pairs",
+    ).with_columns(pl.coalesce("source_doi_pairs", "source_doi").alias("source_doi"))
+    pairs = enriched.drop(
+        [
+            c
+            for c in (
+                "primary_doi",
+                "alternate_doi",
+                "in_rs_graph",
+                "doi_source",
+                "published_doi",
+                "published_doi_lookup_ok",
+                "semantic_scholar_doi",
+                "semantic_scholar_ok",
+                "semantic_scholar_found",
+            )
+            if c in enriched.columns
+        ]
+    )
+    responses: list[dict[str, Any]] = []
+    external_ids = semantic_scholar_external_ids(
+        sorted(pairs["source_doi"].unique().to_list()),
+        source.cache_dir(),
+        semantic_scholar_api_key,
+        [],
+    )
+    published = lookup_published_dois(source, frame, pairs, responses)
+    new = flag_in_rs_graph(add_dois(pairs, external_ids, published))
+    old_flags = enriched.select("article_id", "repo_identifier", "in_rs_graph", "status")
+    new = new.join(
+        old_flags.rename({"in_rs_graph": "in_rs_graph_round3", "status": "status_round3"}),
+        on=["article_id", "repo_identifier"],
+        how="left",
+    ).with_columns(
+        pl.when(pl.col("in_rs_graph"))
+        .then(pl.lit("already_in_rs_graph"))
+        .when(pl.col("status_round3") == "already_in_rs_graph")
+        .then(pl.lit("not_scored_after_doi_change"))
+        .otherwise(pl.col("status_round3"))
+        .alias("status")
+    )
+    new = new.drop("status_round3")
+    new.write_parquet(source.path(f"enriched-{FOLLOW_UP}"))
+    pl.DataFrame(responses, schema=RESPONSES_SCHEMA).write_parquet(
+        source.path(f"api-responses-{FOLLOW_UP}")
+    )
+    return new

@@ -78,6 +78,40 @@ def read(row: dict[str, Any], data: bytes | None) -> documents.Paper | None:
     return paper
 
 
+def published_dois(
+    rows: list[dict[str, Any]], cache: Path, responses: list[dict[str, Any]]
+) -> dict[str, str | None]:
+    """Read the published DOI each preprint's Janeway API record carries (`doi`)."""
+    folder = cache / "published_doi" / "janeway_api"
+    wanted = {r["article_id"] for r in rows}
+    result: dict[str, str | None] = {}
+    if all((folder / f"{pk}.json").exists() for pk in wanted):
+        records: dict[str, dict[str, Any]] = {}
+    else:
+        records = {}
+        url: str | None = f"{API_URL}?limit={API_PAGE_SIZE}&offset=0"
+        while url:
+            response = documents.http_get(url)
+            assert response is not None
+            data = response.json()
+            records.update({str(r["pk"]): r for r in data["results"] if str(r["pk"]) in wanted})
+            url = data.get("next")
+            time.sleep(1)
+    for pk in sorted(wanted):
+        if pk not in records and not (folder / f"{pk}.json").exists():
+            continue
+        ok, record = documents.cached_lookup(
+            "janeway_api",
+            pk,
+            folder,
+            lambda pk=pk: {k: v for k, v in records[pk].items() if k in ("pk", "doi")},
+            responses,
+        )
+        if ok:
+            result[pk] = documents.clean_doi(record.get("doi"))
+    return result
+
+
 SOURCE = pipeline.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-eartharxiv",
@@ -86,4 +120,5 @@ SOURCE = pipeline.Source(
     fetch=fetch,
     read=read,
     workers=4,
+    published_dois=published_dois,
 )

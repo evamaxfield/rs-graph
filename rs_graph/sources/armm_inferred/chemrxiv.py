@@ -70,6 +70,45 @@ def read(row: dict[str, Any], data: bytes | None) -> documents.Paper | None:
     return documents.Paper(text=data.decode()) if data else None
 
 
+def _crossref_relation(base_doi: str) -> dict[str, Any]:
+    """Return the first Crossref record under this preprint's DOI forms that names a journal."""
+    candidates = [
+        base_doi,
+        *[f"{base_doi}{s}{v}" for s in (".v", "-v", "/v") for v in (1, 2, 3)],
+    ]
+    record: dict[str, Any] = {}
+    for doi in candidates:
+        response = documents.http_get(f"https://api.crossref.org/works/{doi}")
+        if response is None:
+            continue
+        message = response.json()["message"]
+        record = {"doi": message.get("DOI"), "relation": message.get("relation") or {}}
+        if record["relation"].get("is-preprint-of"):
+            break
+    return record
+
+
+def published_dois(
+    rows: list[dict[str, Any]], cache: Path, responses: list[dict[str, Any]]
+) -> dict[str, str | None]:
+    """Read the `is-preprint-of` relation Crossref records for each preprint."""
+
+    def one(row: dict[str, Any]) -> tuple[bool, str | None]:
+        ok, data = documents.cached_lookup(
+            "crossref_relation",
+            row["source_doi"],
+            cache / "published_doi" / "crossref_relation",
+            lambda: _crossref_relation(row["source_doi"]),
+            responses,
+        )
+        if not ok:
+            return False, None
+        related = (data.get("relation") or {}).get("is-preprint-of") or []
+        return True, documents.clean_doi(related[0].get("id")) if related else None
+
+    return documents.run_lookups(rows, one, 4, "Crossref published DOIs")
+
+
 SOURCE = pipeline.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-chemrxiv",
@@ -79,4 +118,5 @@ SOURCE = pipeline.Source(
     read=read,
     text_scope="abstract",
     workers=1,
+    published_dois=published_dois,
 )

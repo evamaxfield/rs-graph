@@ -499,12 +499,93 @@ def finish(names: list[str], sheets: bool = True) -> None:
         combine_annotation_sheets.combine()
 
 
+def finish_published(names: list[str]) -> None:
+    """Write results with the per-source DOIs and a summary of what the lookups changed."""
+    for name in names:
+        source = load_source(name)
+        kind = pipeline.FOLLOW_UP
+        results = pipeline.finish(source, f"enriched-{kind}", f"results-{kind}")
+        old = pl.read_parquet(source.path("results"))
+        pairs = results.select(
+            "article_id",
+            "source_doi",
+            "primary_doi",
+            "alternate_doi",
+            "doi_source",
+            "published_doi",
+            "semantic_scholar_doi",
+        ).unique("article_id")
+        looked_up = pairs.filter(pl.col("published_doi").is_not_null())
+        both = looked_up.filter(pl.col("semantic_scholar_doi").is_not_null())
+        keys = ["article_id", "repo_identifier"]
+        merged = old.select(*keys, pl.col("status").alias("old_status")).join(
+            results.select(*keys, "status"), on=keys, how="left"
+        )
+        stats = {
+            "articles": len(pairs),
+            "source_lookup_found_published_doi": len(looked_up),
+            "semantic_scholar_found_other_doi": int(
+                pairs.filter(pl.col("semantic_scholar_doi") != pl.col("source_doi")).height
+            ),
+            "both_found": len(both),
+            "both_agree": int(
+                both.filter(pl.col("published_doi") == pl.col("semantic_scholar_doi")).height
+            ),
+            "doi_source_counts": dict(pairs["doi_source"].value_counts().iter_rows()),
+            "newly_dropped_scored_pairs": int(
+                merged.filter(
+                    (pl.col("old_status") == "scored")
+                    & (pl.col("status") == "already_in_rs_graph")
+                ).height
+            ),
+            "released_from_rs_graph_unscored": int(
+                (results["status"] == "not_scored_after_doi_change").sum()
+            ),
+            "rates": pair_rates(results, len(pl.read_parquet(source.path("frame")))),
+            "status_counts": dict(results["status"].value_counts().iter_rows()),
+        }
+        path = source.outputs_dir() / f"{name}-summary-{kind}.json"
+        path.write_text(json.dumps(stats, indent=1))
+        print(name, json.dumps(stats))
+
+
+def apply_published(names: list[str]) -> None:
+    """Run each source's published-DOI lookups and redo the RS-Graph check."""
+    from dotenv import dotenv_values
+
+    api_key = dotenv_values(".env").get("SEMANTIC_SCHOLAR_API_KEY")
+    for name in names:
+        pipeline.apply_published_dois(load_source(name), api_key)
+
+
+def sheets_published() -> None:
+    """Write `-v2` sheets that swap out pairs now found in RS-Graph, then the combined one."""
+    for name in annotation_sheet.FORWARD_SOURCES:
+        source = load_source(name)
+        results = pl.read_parquet(source.path(f"results-{pipeline.FOLLOW_UP}"))
+        counts = annotation_sheet.redraw_sheet(
+            results, name, annotation_sheet.review_dir(source.data_folder)
+        )
+        print(name, counts)
+    print("combined rows changed:", combine_annotation_sheets.combine_v2())
+
+
 def main() -> None:
     """Command line entry point."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=["frame", "remote-fetch", "enrich", "remote-score", "finish", "teardown"],
+        choices=[
+            "frame",
+            "remote-fetch",
+            "enrich",
+            "remote-score",
+            "finish",
+            "teardown",
+            "published-doi",
+            "finish-published",
+            "sheets-published",
+        ],
     )
     parser.add_argument("--source", nargs="+", default=list(pipeline.SOURCE_NAMES))
     parser.add_argument("--label", default="fetch")
@@ -529,6 +610,12 @@ def main() -> None:
         remote_score(args.source)
     elif args.command == "finish":
         finish(args.source)
+    elif args.command == "published-doi":
+        apply_published(args.source)
+    elif args.command == "finish-published":
+        finish_published(args.source)
+    elif args.command == "sheets-published":
+        sheets_published()
     else:
         teardown()
 

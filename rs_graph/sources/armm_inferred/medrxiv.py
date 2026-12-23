@@ -35,4 +35,5 @@ SOURCE = pipeline.Source(
     ),
     read=biorxiv.read,
     workers=32,
+    published_dois=biorxiv.published_dois_for(SOURCE_NAME),
 )

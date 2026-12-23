@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 
@@ -75,6 +76,29 @@ def review_dir(data_folder: str) -> Path:
     return pipeline.DATA_ROOT / data_folder / "review"
 
 
+def _sheet_frame(pairs: pl.DataFrame) -> pl.DataFrame:
+    """Return the sheet rows for pairs that carry `example_id` and the results columns."""
+    return pairs.select(
+        "example_id",
+        "source",
+        "primary_doi",
+        "alternate_doi",
+        ("https://doi.org/" + pl.col("primary_doi")).alias("doi_url"),
+        "article_url",
+        "title",
+        pl.col("publication_year").cast(pl.String).alias("year"),
+        "repo_url",
+        pl.col("raw_urls").list.first().alias("original_link_url"),
+        pl.col("contexts")
+        .list.first()
+        .str.replace_all(r"\s+", " ")
+        .str.slice(0, SHEET_CONTEXT_CHARS)
+        .alias("link_context"),
+        pl.lit("").alias("label"),
+        pl.lit("").alias("notes"),
+    )
+
+
 def write_annotation_sheet(
     results: pl.DataFrame, source: str, out_dir: Path, seed: int = SEED
 ) -> pl.DataFrame:
@@ -109,25 +133,7 @@ def write_annotation_sheet(
             .alias("example_id")
         )
     )
-    sheet = pairs.select(
-        "example_id",
-        "source",
-        "primary_doi",
-        "alternate_doi",
-        ("https://doi.org/" + pl.col("primary_doi")).alias("doi_url"),
-        "article_url",
-        "title",
-        pl.col("publication_year").cast(pl.String).alias("year"),
-        "repo_url",
-        pl.col("raw_urls").list.first().alias("original_link_url"),
-        pl.col("contexts")
-        .list.first()
-        .str.replace_all(r"\s+", " ")
-        .str.slice(0, SHEET_CONTEXT_CHARS)
-        .alias("link_context"),
-        pl.lit("").alias("label"),
-        pl.lit("").alias("notes"),
-    )
+    sheet = _sheet_frame(pairs)
     assert sheet.columns == SHEET_COLUMNS and sheet["example_id"].is_unique().all()
     out_dir.mkdir(parents=True, exist_ok=True)
     sheet.write_csv(sheet_path)
@@ -140,3 +146,64 @@ def write_annotation_sheet(
         "repo_identifier",
     ).write_csv(key_path)
     return pl.DataFrame(counts)
+
+
+def redraw_sheet(
+    results: pl.DataFrame, source: str, out_dir: Path, seed: int = SEED
+) -> dict[str, int]:
+    """Write a `-v2` sheet that drops pairs no longer scored and redraws them in their band.
+
+    Rows that are still valid keep their example_id and position, with their DOI columns
+    refreshed. A dropped row is replaced, in place, by the next pair drawn from the same
+    sub-band with the same seed from pairs not in the old sheet. The old sheet is not touched.
+    """
+    stem = f"eva-annotation-{source}-armm-inferred-50"
+    old_key = pl.read_csv(out_dir / f"{stem}-key.csv", infer_schema=False)
+    key_cols = ["article_id", "repo_identifier"]
+    matched = results.filter(
+        (pl.col("status") == "scored") & (pl.col("armm_label") == "match")
+    ).sort(*key_cols)
+    valid = old_key.join(matched.select(*key_cols), on=key_cols, how="semi")
+    dropped = old_key.join(valid.select(*key_cols), on=key_cols, how="anti")
+    replacements: dict[str, list[dict[str, Any]]] = {}
+    for band, low, high, _ in SUB_BANDS:
+        missing = dropped.filter(pl.col("sub_band") == band).height
+        pool = matched.filter(pl.col("armm_confidence").is_between(low, high, "left")).join(
+            old_key.select(*key_cols), on=key_cols, how="anti"
+        )
+        taken = pool.sample(n=min(missing, pool.height), seed=seed)
+        replacements[band] = taken.select(*key_cols).to_dicts()
+    valid_keys = set(zip(valid["article_id"], valid["repo_identifier"], strict=True))
+    rows: list[dict[str, Any]] = []
+    for row in old_key.to_dicts():
+        if (row["article_id"], row["repo_identifier"]) in valid_keys:
+            rows.append({**row, "replaced": "no"})
+        elif replacements[row["sub_band"]]:
+            new = replacements[row["sub_band"]].pop(0)
+            rows.append({"sub_band": row["sub_band"], **new, "replaced": "yes"})
+    pairs = (
+        pl.DataFrame(rows)
+        .select("sub_band", *key_cols, "replaced")
+        .join(matched, on=key_cols, how="left")
+        .with_columns(
+            pl.struct("source", "article_id", "repo_identifier")
+            .map_elements(
+                lambda p: example_id(p["source"], p["article_id"], p["repo_identifier"]),
+                return_dtype=pl.String,
+            )
+            .alias("example_id")
+        )
+    )
+    sheet_path = out_dir / f"{stem}-v2.csv"
+    key_path = out_dir / f"{stem}-v2-key.csv"
+    if sheet_path.exists() or key_path.exists():
+        raise FileExistsError(f"Refusing to overwrite {sheet_path} or {key_path}")
+    sheet = _sheet_frame(pairs)
+    assert sheet.columns == SHEET_COLUMNS and sheet["example_id"].is_unique().all()
+    sheet.write_csv(sheet_path)
+    pairs.select(*KEY_COLUMNS).write_csv(key_path)
+    return {
+        "rows": sheet.height,
+        "replaced": int((pairs["replaced"] == "yes").sum()),
+        "dropped": dropped.height,
+    }

@@ -87,6 +87,13 @@ def read(row: dict[str, Any], data: bytes | None) -> documents.Paper | None:
     return paper
 
 
+def published_dois(
+    rows: list[dict[str, Any]], cache: Path, responses: list[dict[str, Any]]
+) -> dict[str, str | None]:
+    """Look up each preprint's published DOI in the OSF API."""
+    return documents.osf_published_dois(rows, cache, responses, SOURCE_NAME)
+
+
 SOURCE = pipeline.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-psyarxiv",
@@ -95,4 +102,5 @@ SOURCE = pipeline.Source(
     fetch=fetch,
     read=read,
     workers=12,
+    published_dois=published_dois,
 )

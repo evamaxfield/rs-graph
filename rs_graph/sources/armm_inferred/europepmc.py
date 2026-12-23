@@ -61,6 +61,50 @@ def read(row: dict[str, Any], data: bytes | None) -> documents.Paper | None:
     return documents.read_jats(data) if data else None
 
 
+def _core_record(query: str) -> dict[str, Any]:
+    response = documents.thread_session().get(
+        f"{REST_BASE_URL}/search",
+        params={"query": query, "format": "json", "resultType": "core", "pageSize": 1},
+        timeout=documents.HTTP_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    results = (response.json().get("resultList") or {}).get("result", [])
+    return results[0] if results else {}
+
+
+def published_dois(
+    rows: list[dict[str, Any]], cache: Path, responses: list[dict[str, Any]]
+) -> dict[str, str | None]:
+    """Follow each preprint's "Preprint of" link to the published record and read its DOI."""
+    folder = cache / "published_doi"
+
+    def one(row: dict[str, Any]) -> tuple[bool, str | None]:
+        ok, preprint = documents.cached_lookup(
+            "europepmc_preprint",
+            row["article_id"],
+            folder / "europepmc_preprint",
+            lambda: _core_record(f"EXT_ID:{row['article_id']} AND SRC:PPR"),
+            responses,
+        )
+        if not ok:
+            return False, None
+        corrections = (preprint.get("commentCorrectionList") or {}).get("commentCorrection", [])
+        targets = [c for c in corrections if c.get("type") == "Preprint of" and c.get("id")]
+        if not targets:
+            return True, None
+        key = f"{targets[0].get('source')}:{targets[0].get('id')}"
+        ok, published = documents.cached_lookup(
+            "europepmc_published",
+            key,
+            folder / "europepmc_published",
+            lambda: _core_record(f"EXT_ID:{targets[0]['id']} AND SRC:{targets[0]['source']}"),
+            responses,
+        )
+        return ok, documents.clean_doi(published.get("doi")) if ok else None
+
+    return documents.run_lookups(rows, one, 8, "Europe PMC published DOIs")
+
+
 SOURCE = pipeline.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-europepmc",
@@ -69,4 +113,5 @@ SOURCE = pipeline.Source(
     fetch=fetch,
     read=read,
     workers=16,
+    published_dois=published_dois,
 )
