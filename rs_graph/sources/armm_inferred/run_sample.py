@@ -354,6 +354,7 @@ def remote_score(names: list[str]) -> None:
     state = _state()
     bucket = state["bucket"]
     s3 = remote._s3()
+    remote.upload_code(bucket, _repo_root())
     objects = {"code": "code/code.tar"}
     for name in names:
         key = f"inputs/{name}.parquet"
