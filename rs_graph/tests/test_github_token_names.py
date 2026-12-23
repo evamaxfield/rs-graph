@@ -7,7 +7,7 @@ import pytest
 
 from rs_graph import types
 from rs_graph.enrichment import github
-from rs_graph.sources.armm_inferred import tokens
+from rs_graph.sources.armm_inferred import enrich
 from rs_graph.utils import github_token_names
 
 SECRET = "github_pat_SECRETVALUE0123456789abcdef"
@@ -59,15 +59,15 @@ def test_bad_credentials_prints_the_name_and_not_the_token(
     assert SECRET not in printed.out + printed.err
 
 
-def test_the_pool_names_a_rejected_token_and_does_not_print_it(
+def test_a_rejected_token_is_named_and_not_printed(
     tokens_file: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class Response:
         status_code = 401
 
-    monkeypatch.setattr(tokens.requests, "get", lambda *args, **kwargs: Response())
-    pool = tokens.GitHubTokenPool(str(tokens_file))
-    assert pool.n_working == 0
+    monkeypatch.setattr(enrich.requests, "get", lambda *args, **kwargs: Response())
+    with pytest.raises(enrich.NotEnoughGitHubTokensError):
+        enrich.working_github_tokens(str(tokens_file))
     printed = capsys.readouterr()
     assert "'eva' was rejected" in printed.out
     assert SECRET not in printed.out + printed.err

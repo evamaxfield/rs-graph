@@ -23,7 +23,6 @@ from rs_graph.sources.armm_inferred import (
     http_fetch,
     osf,
     pmc,
-    tokens,
 )
 
 ###############################################################################
@@ -312,31 +311,31 @@ def test_eartharxiv_keeps_the_api_doi_in_its_frame_row(tmp_path: Path) -> None:
 # GitHub tokens
 
 
-def test_the_github_pool_stops_when_fewer_than_three_tokens_work(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setattr(tokens, "load_gh_tokens", lambda path: ["t1", "t2", "t3", "t4"])
-    monkeypatch.setattr(tokens, "remember_github_token_names", lambda path: None)
+def _fake_github(monkeypatch: pytest.MonkeyPatch, all_tokens: list[str], working: set[str]):
+    """Make `working_github_tokens` see these tokens, with GitHub accepting only `working`."""
 
     class Response:
         def __init__(self, token: str) -> None:
-            # Only t1 and t2 work; the others are revoked
-            self.status_code = 200 if token in ("Bearer t1", "Bearer t2") else 401
+            self.status_code = 200 if token.removeprefix("Bearer ") in working else 401
 
+    monkeypatch.setattr(enrich, "load_gh_tokens", lambda path: set(all_tokens))
+    monkeypatch.setattr(enrich, "remember_github_token_names", lambda path: None)
     monkeypatch.setattr(
-        tokens.requests, "get", lambda url, headers, timeout: Response(headers["Authorization"])
+        enrich.requests, "get", lambda url, headers, timeout: Response(headers["Authorization"])
     )
-    pool = tokens.GitHubTokenPool("unused.yml")
-    assert pool.n_working == 2
-    with pytest.raises(tokens.NotEnoughTokensError):
-        pool.next_token()
 
 
-def test_the_pool_does_not_check_tokens_until_asked(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tokens, "load_gh_tokens", lambda path: ["t1"])
-    monkeypatch.setattr(tokens, "remember_github_token_names", lambda path: None)
-    monkeypatch.setattr(tokens.requests, "get", lambda *a, **k: pytest.fail("network call"))
-    tokens.GitHubTokenPool("unused.yml")
+def test_the_run_stops_when_fewer_than_three_github_tokens_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_github(monkeypatch, ["t1", "t2", "t3", "t4"], {"t1", "t2"})
+    with pytest.raises(enrich.NotEnoughGitHubTokensError):
+        enrich.working_github_tokens("unused.yml")
+
+
+def test_revoked_tokens_are_dropped_and_the_rest_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_github(monkeypatch, ["t1", "t2", "t3", "t4"], {"t1", "t2", "t3"})
+    assert enrich.working_github_tokens("unused.yml") == ["t1", "t2", "t3"]
 
 
 ###############################################################################

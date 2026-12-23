@@ -1,22 +1,21 @@
-"""Steps 3-6, on the Mac or the orchestrator: clean and dedupe links into pairs, resolve each
-article's DOIs, drop pairs already in RS-Graph, fetch OpenAlex and GitHub data, build the ARMM
-input text, and later merge the ARMM scores back.
+"""Steps 3-6, on the Mac: clean and dedupe links into pairs, resolve each article's DOIs, drop
+pairs already in RS-Graph, fetch OpenAlex and GitHub data, build the ARMM input text, and later
+merge the ARMM scores back.
 
-This module needs an environment with RS-Graph's types, API tokens and sci-soft-models, so the
-fetch servers never import it. Every step is a function on dataframes, so the sample command
-line (`run_sample.py`) and the full run (`orchestrator.py`, one shard at a time) share all of
-the logic:
-- `enrich_tables`: steps 3-6 on one set of frame, link and fetch tables;
-- `enrich`: the same, reading and writing the source's sample tables;
+These steps call rate-limited APIs with your tokens, so they run in one process on the Mac, one
+chunk at a time, and every answer is cached on disk (see `api_cache.py`). Every step is a
+function on dataframes:
+- `enrich_tables`: steps 3-6 on one chunk's frame, link and fetch tables;
 - `merge_scores`: after scoring, join the ARMM scores to the pairs; mark those over the cutoff.
 """
 
 from __future__ import annotations
 
 import functools
-import json
+import itertools
 import pickle
 import re
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,7 +24,9 @@ from typing import Any
 import backoff
 import polars as pl
 import pyalex
+import requests
 from datasets import Dataset, load_dataset
+from gh_tokens_loader import load_gh_tokens
 from sci_soft_models import binary_article_repo_em
 from sci_soft_models.binary_article_repo_em import main as armm_main
 from tqdm import tqdm
@@ -35,8 +36,9 @@ from ...bin import pipeline_utils
 from ...db import models as db_models
 from ...enrichment import article, entity_matching, github
 from ...utils import code_host_parsing
+from ...utils.github_token_names import github_token_name, remember_github_token_names
 from ...utils.identifier_normalization import normalize_doi_col
-from . import api_cache, documents, extract, tokens
+from . import api_cache, documents, extract, http_fetch
 from .extract import DATA_ROOT, RESPONSES_SCHEMA, Source
 
 ###############################################################################
@@ -44,10 +46,20 @@ from .extract import DATA_ROOT, RESPONSES_SCHEMA, Source
 RS_GRAPH_HF_DATASET = "sci-soft-collections/rs-graph-v2-full"
 # The confidence a pair needs for the paper's cutoff
 ARMM_THRESHOLD = 0.9994
-DEFAULT_SEED = 20261222
 OPEN_ALEX_THREADS = 16
 GITHUB_ATTEMPTS = 3
 GITHUB_RETRY_SECONDS = 60
+# One cache for every source and run, so a repository linked from two sources is fetched once
+DEFAULT_CACHE_DIR = DATA_ROOT / "rs-graph-armm-inferred-cache"
+# Fewer working GitHub tokens than this stops the run: the lookups would take too long
+MIN_GITHUB_TOKENS = 3
+GITHUB_RATE_LIMIT_URL = "https://api.github.com/rate_limit"
+# GitHub allows 5,000 requests an hour per token and a repository costs about three requests
+# (the repository, its README and its commit count); stay a little under, as other work may
+# share a token
+GITHUB_REQUESTS_PER_TOKEN_HOUR = 5000
+GITHUB_REQUESTS_PER_REPOSITORY = 3
+GITHUB_QUOTA_SHARE = 0.9
 # `article_id|repo_identifier` joins a pair to its ARMM input and score
 PAIR_ID_SEPARATOR = "|"
 # GitHub errors that mean "this repository has no data" for good, as opposed to a rate limit,
@@ -62,18 +74,14 @@ class EnrichSettings:
     github_tokens_file: str = pipeline_utils.DEFAULT_GITHUB_TOKENS_FILE
     open_alex_tokens_file: str = pipeline_utils.DEFAULT_OPEN_ALEX_TOKENS_FILE
     semantic_scholar_api_key: str | None = None
-    # Folder for the Semantic Scholar, OpenAlex and GitHub caches (a full run shares one
-    # across all sources, so a repository linked from two sources is fetched once)
-    shared_cache_dir: Path | None = None
+    # Folder for the Semantic Scholar, OpenAlex, GitHub and published-DOI caches
+    cache_dir: Path = DEFAULT_CACHE_DIR
     # Per-repository pickles that earlier, pre-standardized runs saved, reused to save API calls
     legacy_repo_cache_dir: Path | None = None
     # Ask again about keys the API said (definitely) have no answer
     retry_negative: bool = False
     # Which pairs RS-Graph already holds; loaded from Hugging Face when None
     rs_graph_check: pl.DataFrame | None = None
-    # The published DOIs the fetch servers already looked up; the source's lookup runs here
-    # (cached) when None
-    published_doi_lookups: pl.DataFrame | None = None
     responses: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -270,21 +278,18 @@ def lookup_published_dois(
     pairs: pl.DataFrame,
     settings: EnrichSettings,
 ) -> dict[str, str | None]:
-    """Return the published DOI per article, from the fetch servers' lookups or the source's.
+    """Return the published DOI per article from the source's own cached lookup, if any.
 
-    A full run looks the DOIs up on the fetch servers, while the paper's data is at hand (PMC
-    reads the "published as" link from the XML it already has), and passes the answers in
-    `settings.published_doi_lookups`. Otherwise the source's own lookup runs here (cached).
+    PMC's lookup starts from the "published as" link read at fetch time, which is why each row
+    carries the fetch table's columns (see `extract.lookup_rows`).
     """
-    if settings.published_doi_lookups is not None:
-        return dict(settings.published_doi_lookups.iter_rows())
     if source.published_dois is None:
         return {}
     articles_with_pairs = pairs["article_id"].unique().to_list()
     rows = extract.lookup_rows(
         frame.filter(pl.col("article_id").is_in(articles_with_pairs)), fetch_df
     )
-    return source.published_dois(rows, source.cache_dir(), settings.responses)
+    return source.published_dois(rows, settings.cache_dir, settings.responses)
 
 
 ###############################################################################
@@ -371,10 +376,9 @@ def resolve_dois_and_flag(
     settings: EnrichSettings,
 ) -> pl.DataFrame:
     """Resolve each pair's DOIs (Semantic Scholar, the source's lookup); flag RS-Graph hits."""
-    cache_dir = settings.shared_cache_dir or source.cache_dir()
     semantic_scholar_ids_by_doi = semantic_scholar_external_ids(
         sorted(pairs["source_doi"].unique().to_list()),
-        cache_dir,
+        settings.cache_dir,
         settings.semantic_scholar_api_key,
         settings.responses,
     )
@@ -394,19 +398,22 @@ def resolve_dois_and_flag(
 
 
 def fetch_openalex_works(
-    dois: list[str], settings: EnrichSettings, cache_dir: Path
+    dois: list[str], settings: EnrichSettings
 ) -> dict[str, dict[str, Any]]:
     """Fetch the raw OpenAlex work per DOI (threaded, cached); failures are not returned."""
     if not dois:
         return {}
-    token_pool = tokens.load_open_alex_pool(settings.open_alex_tokens_file)
-    folder = cache_dir / "openalex_work"
+    # `next` on an itertools.cycle is safe to call from several threads
+    open_alex_tokens = itertools.cycle(
+        pipeline_utils._load_open_alex_tokens(settings.open_alex_tokens_file)
+    )
+    folder = settings.cache_dir / "openalex_work"
 
     def fetch_work_for_doi(doi: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         def fetch_from_openalex() -> dict[str, Any]:
             return dict(
                 article.get_open_alex_work_from_doi(
-                    open_alex_token=token_pool.next_token(), doi=doi
+                    open_alex_token=next(open_alex_tokens), doi=doi
                 )
             )
 
@@ -464,12 +471,65 @@ def github_from_json(data: dict[str, Any]) -> types.GitHubResultModels:
     )
 
 
+class NotEnoughGitHubTokensError(RuntimeError):
+    """Fewer than `MIN_GITHUB_TOKENS` GitHub tokens work."""
+
+
+def working_github_tokens(tokens_file: str) -> list[str]:
+    """Return the tokens GitHub accepts; a token it rejects (401) is named, never shown.
+
+    Raises `NotEnoughGitHubTokensError` when fewer than `MIN_GITHUB_TOKENS` work, so the run
+    stops and says why instead of marking every repository as failed.
+    """
+    remember_github_token_names(tokens_file)
+    candidates = sorted(load_gh_tokens(tokens_file))
+    working = []
+    for token in candidates:
+        response = requests.get(
+            GITHUB_RATE_LIMIT_URL, headers={"Authorization": f"Bearer {token}"}, timeout=20
+        )
+        if response.status_code == 401:
+            print(f"GitHub token '{github_token_name(token)}' was rejected (401)", flush=True)
+        else:
+            working.append(token)
+    print(f"GitHub tokens: {len(working)} working of {len(candidates)}")
+    if len(working) < MIN_GITHUB_TOKENS:
+        raise NotEnoughGitHubTokensError(
+            f"only {len(working)} GitHub tokens work; renew {tokens_file}"
+        )
+    return working
+
+
+def paced_github_tokens(tokens_file: str) -> tuple[int, Callable[[], str]]:
+    """Return how many tokens work and a function that hands them out in turn, paced.
+
+    Repositories are paced to what the working tokens allow per hour, so GitHub's limit is not
+    hit and then retried over and over.
+    """
+    tokens = working_github_tokens(tokens_file)
+    token_cycle = itertools.cycle(tokens)
+    limiter = http_fetch.RateLimiter(
+        len(tokens)
+        * GITHUB_REQUESTS_PER_TOKEN_HOUR
+        * GITHUB_QUOTA_SHARE
+        / 3600
+        / GITHUB_REQUESTS_PER_REPOSITORY
+    )
+
+    def next_token() -> str:
+        """Wait for this repository's slot under the hourly limit, then take the next token."""
+        limiter.wait()
+        return next(token_cycle)
+
+    return len(tokens), next_token
+
+
 class TemporaryGitHubError(Exception):
     """A GitHub error that may pass (rate limit, server error, timeout), so it is retried."""
 
 
 def fetch_github_repo(
-    identifier: str, source_name: str, token_pool: tokens.GitHubTokenPool
+    identifier: str, source_name: str, next_token: Callable[[], str]
 ) -> types.GitHubResultModels:
     """Fetch one repository's data and README from GitHub, retrying temporary errors.
 
@@ -491,7 +551,7 @@ def fetch_github_repo(
         result = github.process_github_repo(
             source=source_name,
             repo_parts=types.RepoParts(host="github", owner=owner, name=repo),
-            github_api_key=token_pool.next_token(),
+            github_api_key=next_token(),
             fetch_repo_data=True,
             fetch_repo_languages=False,
             fetch_repo_readme=True,
@@ -508,8 +568,32 @@ def fetch_github_repo(
     return attempt()
 
 
+def read_legacy_pickle(
+    identifier: str, legacy_dir: Path | None
+) -> api_cache.CachedEntry | None:
+    """Return the answer an earlier, pre-cache run saved for a repository, if it has one.
+
+    Those runs pickled either the repository's data or the error GitHub gave. A missing or
+    blocked repository counts as a definite failure; any other error is not an answer, so the
+    API is asked again.
+    """
+    path = legacy_dir / f"{api_cache.safe_name(identifier)}.pkl" if legacy_dir else None
+    if path is None or not path.exists():
+        return None
+    # These pickles were written by this project's own earlier runs
+    with open(path, "rb") as f:
+        legacy_result = pickle.load(f)
+    saved_at = api_cache.utc_timestamp()
+    if not isinstance(legacy_result, types.ErrorResult):
+        return api_cache.CachedEntry(github_to_json(legacy_result), saved_at)
+    if DEFINITE_GITHUB_ERROR.search(legacy_result.error):
+        reason = api_cache.error_text(api_cache.DefiniteFailureError(legacy_result.error))
+        return api_cache.CachedEntry(None, saved_at, reason)
+    return None
+
+
 def fetch_repos(
-    repo_identifiers: list[str], source_name: str, settings: EnrichSettings, cache_dir: Path
+    repo_identifiers: list[str], source_name: str, settings: EnrichSettings
 ) -> dict[str, types.GitHubResultModels]:
     """Fetch GitHub repository data per "owner/repo": cache, then old pickles, then the API.
 
@@ -517,60 +601,47 @@ def fetch_repos(
     is recorded in the responses and not cached, so the next run tries it again. The GitHub
     tokens are only checked when some repository is not cached.
     """
-    folder = cache_dir / "github_repo"
-    token_pool = tokens.github_pool(settings.github_tokens_file)
+    folder = settings.cache_dir / "github_repo"
     repos: dict[str, types.GitHubResultModels] = {}
 
     def take_from_cache(identifier: str) -> bool:
         """Fill `repos` from the cache or old pickles; return False when the API is needed."""
         cached = api_cache.read_cache(folder, identifier)
-        if cached is not None and (
-            cached.negative_reason is None or not settings.retry_negative
-        ):
-            ok = cached.negative_reason is None
-            if ok:
-                repos[identifier] = github_from_json(cached.data)
-            settings.responses.append(
-                api_cache.response_row(
-                    "github_repo",
+        if cached is None or (cached.negative_reason is not None and settings.retry_negative):
+            cached = read_legacy_pickle(identifier, settings.legacy_repo_cache_dir)
+            if cached is not None:
+                # Move the answer into the cache, so the pickle is only read once
+                api_cache.write_cache(
+                    folder,
                     identifier,
-                    ok,
-                    cached.negative_reason,
-                    cached.saved_at,
-                    cached.data,
-                    negative=not ok,
+                    cached.data
+                    if cached.negative_reason is None
+                    else {api_cache.NEGATIVE_KEY: cached.negative_reason},
                 )
+        if cached is None:
+            return False
+        ok = cached.negative_reason is None
+        if ok:
+            repos[identifier] = github_from_json(cached.data)
+        settings.responses.append(
+            api_cache.response_row(
+                "github_repo",
+                identifier,
+                ok,
+                cached.negative_reason,
+                cached.saved_at,
+                cached.data,
+                negative=not ok,
             )
-            return True
-        legacy_path = (
-            settings.legacy_repo_cache_dir / f"{api_cache.safe_name(identifier)}.pkl"
-            if settings.legacy_repo_cache_dir
-            else None
         )
-        if legacy_path is not None and legacy_path.exists():
-            # These pickles were written by this project's own earlier runs
-            with open(legacy_path, "rb") as f:
-                legacy_result = pickle.load(f)
-            if not isinstance(legacy_result, types.ErrorResult):
-                payload = github_to_json(legacy_result)
-                api_cache.write_cache(folder, identifier, payload)
-                repos[identifier] = legacy_result
-                settings.responses.append(
-                    api_cache.response_row(
-                        "github_repo",
-                        identifier,
-                        True,
-                        None,
-                        api_cache.utc_timestamp(),
-                        payload,
-                    )
-                )
-                return True
-        return False
+        return True
 
     uncached = [i for i in repo_identifiers if not take_from_cache(i)]
     if not uncached:
         return repos
+
+    # Tokens are only checked when something is uncached
+    n_tokens, next_token = paced_github_tokens(settings.github_tokens_file)
 
     def fetch_uncached(
         identifier: str,
@@ -580,14 +651,14 @@ def fetch_repos(
             "github_repo",
             identifier,
             folder,
-            lambda: github_to_json(fetch_github_repo(identifier, source_name, token_pool)),
+            lambda: github_to_json(fetch_github_repo(identifier, source_name, next_token)),
             call_responses,
             catch=(TemporaryGitHubError,),
             retry_negative=settings.retry_negative,
         )
         return identifier, (github_from_json(payload) if ok else None), call_responses
 
-    with ThreadPoolExecutor(max_workers=max(token_pool.n_working, 1)) as executor:
+    with ThreadPoolExecutor(max_workers=n_tokens) as executor:
         results = list(
             tqdm(
                 executor.map(fetch_uncached, uncached),
@@ -721,7 +792,6 @@ def enrich_tables(
     pairs = build_pairs(source, frame, links_df)
     print(f"{source.name}: {len(pairs)} pairs over {pairs['article_id'].n_unique()} articles")
 
-    cache_dir = settings.shared_cache_dir or source.cache_dir()
     pairs = resolve_dois_and_flag(source, frame, fetch_df, pairs, settings)
     # Only pairs new to RS-Graph, with a trustworthy DOI check, need OpenAlex and GitHub
     pairs_to_enrich = pairs.filter(~pl.col("in_rs_graph") & pl.col("semantic_scholar_ok"))
@@ -735,12 +805,11 @@ def enrich_tables(
             if d
         }
     )
-    works = fetch_openalex_works(dois, settings, cache_dir)
+    works = fetch_openalex_works(dois, settings)
     repos = fetch_repos(
         sorted(pairs_to_enrich["repo_identifier"].unique().to_list()),
         source.name,
         settings,
-        cache_dir,
     )
 
     enriched_rows = [enrich_pair(row, source.name, works, repos) for row in pairs.to_dicts()]
@@ -761,38 +830,6 @@ def enrich_tables(
         armm_inputs=armm_inputs,
         responses=pl.DataFrame(settings.responses, schema=RESPONSES_SCHEMA),
     )
-
-
-def update_summary(source: Source, **counts: Any) -> None:
-    """Add counts to the source's summary JSON file, creating it if needed."""
-    path = source.outputs_dir() / f"{source.name}-summary.json"
-    summary = json.loads(path.read_text()) if path.exists() else {}
-    summary.update(counts)
-    path.write_text(json.dumps(summary, indent=1))
-
-
-def enrich(source: Source, settings: EnrichSettings) -> pl.DataFrame:
-    """Run steps 3-6 on the source's sample tables and write the pairs and API responses."""
-    frame = pl.read_parquet(source.path("frame"))
-    links_df = pl.read_parquet(source.path("links"))
-    fetch_df = pl.read_parquet(source.path("fetch"))
-    settings.legacy_repo_cache_dir = settings.legacy_repo_cache_dir or (
-        DATA_ROOT / source.data_folder / "cache" / "repos"
-    )
-    result = enrich_tables(source, frame, links_df, fetch_df, settings)
-    source.outputs_dir().mkdir(parents=True, exist_ok=True)
-    result.pairs.write_parquet(source.path("enriched"))
-    result.armm_inputs.write_parquet(source.path("armm-inputs"))
-    result.responses.write_parquet(source.path("api-responses"))
-    update_summary(
-        source,
-        pairs=len(result.pairs),
-        articles_with_pairs=result.pairs["article_id"].n_unique(),
-        in_rs_graph=int(result.pairs["in_rs_graph"].sum()),
-        to_score=len(result.armm_inputs),
-    )
-    print(result.pairs["status"].value_counts().sort("status"))
-    return result.pairs
 
 
 ###############################################################################
@@ -899,18 +936,3 @@ def merge_scores(enriched: pl.DataFrame, armm_scores: pl.DataFrame) -> pl.DataFr
         )
     )
     return results.select(*[c for c in RESULT_COLUMNS if c in results.columns])
-
-
-def merge_armm_scores(source: Source) -> pl.DataFrame:
-    """Merge the sample's ARMM scores into its enriched pairs and write the results table."""
-    results = merge_scores(
-        pl.read_parquet(source.path("enriched")), pl.read_parquet(source.path("armm-scores"))
-    )
-    results.write_parquet(source.path("results"))
-    update_summary(
-        source,
-        scored=int((results["status"] == "scored").sum()),
-        matched=int((results["armm_label"] == "match").sum()),
-        pass_09994=int(results["pass_09994"].sum()),
-    )
-    return results

@@ -53,6 +53,6 @@ SOURCE = extract.Source(
     read=read,
     workers=12,
     published_dois=published_dois,
-    # One shard is about 3.5 hours of OSF downloads at one a second
-    shard_size=12_000,
+    # OSF allows about one download a second, so a chunk is about 17 minutes
+    chunk_size=1000,
 )

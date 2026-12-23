@@ -1,16 +1,14 @@
-"""Step 2, runs anywhere: fetch each paper, read it to text, and find every GitHub link with
-its context. Writes the links and fetch tables.
+"""Step 2, runs on the Mac or on Coiled workers: fetch each paper, read it to text, and find
+every GitHub link with its context. Produces the links and fetch tables.
 
 A source answers only "what are the articles, and how do I get each one's text and links?" by
-filling in a `Source`. This module drives those functions. It is imported on the fetch servers
-as well as on the orchestrator and the Mac, so it must not import anything the fetch servers
-lack (no sqlmodel, pyalex or sci-soft-models): the later steps live in `enrich.py`.
+filling in a `Source`. This module drives those functions; the later steps (lookups, scoring)
+live in `enrich.py` and `scoring.py`.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -22,16 +20,13 @@ import polars as pl
 from tqdm import tqdm
 
 from . import api_cache, documents, links
+from .run_layout import RunFolder
 
 ###############################################################################
 
 # The folder that holds one `rs-graph-<source>` data folder per source. It is the folder
-# beside rs-graph/ (found from this file, so it works from any working directory); the
-# orchestrator sets RSG_DATA_ROOT to its own disk.
-DATA_ROOT = Path(os.environ.get("RSG_DATA_ROOT") or Path(__file__).resolve().parents[4])
-# The sub-folder of `outputs/` a run writes to: the 1,000-article sample uses the default, the
-# full run sets RSG_OUTPUTS_NAME to `armm-inferred-full`.
-OUTPUTS_NAME = os.environ.get("RSG_OUTPUTS_NAME", "armm-inferred")
+# beside rs-graph/, found from this file so it works from any working directory.
+DATA_ROOT = Path(__file__).resolve().parents[4]
 
 LINKS_SCHEMA: dict[str, Any] = {
     "article_id": pl.String,
@@ -96,8 +91,11 @@ class Source:
         Callable[[list[dict[str, Any]], Path, list[dict[str, Any]]], dict[str, str | None]]
         | None
     ) = None
-    # How many articles one shard holds in a full run (the unit saved, skipped and retried)
-    shard_size: int = 50_000
+    # How many frame rows one chunk holds (the unit saved, skipped and retried on a rerun)
+    chunk_size: int = 1000
+    # True when the papers are read from the AWS paper buckets, which is the work that moves to
+    # Coiled workers in us-east-1; the other sources read from their own servers on the Mac
+    reads_from_s3: bool = False
 
     def __post_init__(self) -> None:
         """Check that the source reads either one article at a time or in bulk, not both."""
@@ -107,17 +105,9 @@ class Source:
                 f"{self.name}: give either fetch and read, or read_in_bulk, and not both"
             )
 
-    def outputs_dir(self) -> Path:
-        """Return the folder this source's output tables go in."""
-        return DATA_ROOT / self.data_folder / "outputs" / OUTPUTS_NAME
-
-    def cache_dir(self) -> Path:
-        """Return the folder this source's API caches go in."""
-        return DATA_ROOT / self.data_folder / "cache" / OUTPUTS_NAME
-
-    def path(self, table_name: str) -> Path:
-        """Return the parquet path for one of this source's tables."""
-        return self.outputs_dir() / f"{self.name}-{table_name}.parquet"
+    def run_folder(self, run_name: str) -> RunFolder:
+        """Return the folder this source's run writes to (see `run_layout`)."""
+        return RunFolder(DATA_ROOT / self.data_folder / "outputs" / run_name)
 
 
 ###############################################################################

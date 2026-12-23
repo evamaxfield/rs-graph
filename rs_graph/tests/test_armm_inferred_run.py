@@ -1,283 +1,230 @@
-"""Tests for the pure helpers of the full run: shard layout, cost ledger, AWS policies and
-start-up scripts, secrets handling, and the orchestrator's small calculations. No network."""
+"""Tests for the pipeline's restart behaviour: chunk naming, skip-done, atomic writes, a
+simulated interruption, the chunk runner and the dataset hand-off. No network, no Coiled."""
 
-import json
-import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from typing import Any
 
 import polars as pl
 import pytest
 
+from rs_graph.bin import armm_inferred_pipeline as pipeline
 from rs_graph.sources.armm_inferred import (
-    aws,
-    aws_setup,
-    orchestrator,
+    api_cache,
+    dataset,
+    enrich,
     run_layout,
-    run_secrets,
-    run_status,
+    scoring,
+    sources,
 )
+from rs_graph.sources.armm_inferred.run_layout import RunFolder
 
-###############################################################################
-# Shards and bucket keys
-
-
-def test_split_into_shards_keeps_every_row_once() -> None:
-    frame = pl.DataFrame({"article_id": [str(i) for i in range(25)]})
-    shards = run_layout.split_into_shards(frame, 10)
-    assert list(shards) == ["shard-0000", "shard-0001", "shard-0002"]
-    assert [len(s) for s in shards.values()] == [10, 10, 5]
-    assert pl.concat(shards.values())["article_id"].to_list() == frame["article_id"].to_list()
+TABLES = run_layout.FETCH_STAGE_TABLES
 
 
-def test_split_into_shards_rejects_empty_shards() -> None:
-    with pytest.raises(ValueError):
-        run_layout.split_into_shards(pl.DataFrame({"a": [1]}), 0)
-
-
-def test_finished_shards_needs_the_done_marker() -> None:
-    keys = [
-        run_layout.table_key("pmc", run_layout.FETCH, "shard-0000", "links"),
-        run_layout.done_key("pmc", run_layout.FETCH, "shard-0000"),
-        run_layout.table_key("pmc", run_layout.FETCH, "shard-0001", "links"),
-        run_layout.done_key("pmc", run_layout.ENRICH, "shard-0002"),
-        run_layout.done_key("arxiv", run_layout.FETCH, "shard-0003"),
-    ]
-    assert run_layout.finished_shards(keys, "pmc", run_layout.FETCH) == {"shard-0000"}
-    assert run_layout.finished_shards(keys, "pmc", run_layout.ENRICH) == {"shard-0002"}
+def _chunk_tables(value: int) -> dict[str, pl.DataFrame]:
+    return {table: pl.DataFrame({"article_id": [str(value)]}) for table in TABLES}
 
 
 ###############################################################################
-# The cost ledger
+# Chunk layout
 
 
-def make_ledger() -> run_status.CostLedger:
-    return run_status.CostLedger(cap_usd=50.0, fixed_overhead_usd=10.0)
+def test_split_into_chunks_keeps_every_row_once_with_stable_names() -> None:
+    chunks = run_layout.split_into_chunks(pl.DataFrame({"a": list(range(5))}), 2)
+    assert list(chunks) == ["chunk-0000", "chunk-0001", "chunk-0002"]
+    assert pl.concat(chunks.values())["a"].to_list() == [0, 1, 2, 3, 4]
 
 
-def test_ledger_counts_running_and_ended_servers() -> None:
-    ledger = make_ledger()
-    ledger.record_launch(run_status.LedgerEntry("i-1", "c7i.4xlarge", "pmc", "fetch", 0.0, 4.0))
-    # After 2 hours: 2 x 0.714 spent; 2 more expected hours; 10 dollars of overhead
-    two_hours = 2 * 3600
-    assert ledger.spent(two_hours) == pytest.approx(1.428)
-    assert ledger.projected(two_hours) == pytest.approx(1.428 + 1.428 + 10.0)
-    ledger.record_end("i-1", two_hours)
-    assert ledger.projected(10 * 3600) == pytest.approx(1.428 + 10.0)
-    assert ledger.spent_by_source("pmc", 10 * 3600) == pytest.approx(1.428)
-    assert ledger.spent_by_source("arxiv", 10 * 3600) == 0
+def test_split_into_chunks_rejects_an_empty_chunk_size() -> None:
+    with pytest.raises(ValueError, match="at least 1"):
+        run_layout.split_into_chunks(pl.DataFrame({"a": [1]}), 0)
 
 
-def test_ledger_refuses_a_launch_that_passes_the_cap() -> None:
-    ledger = make_ledger()
-    ledger.check_launch("c7i.4xlarge", 10.0, now=0.0)
-    with pytest.raises(run_status.SpendCapExceededError):
-        ledger.check_launch("c7i.4xlarge", 100.0, now=0.0)
-
-
-def test_ledger_survives_a_json_round_trip() -> None:
-    ledger = make_ledger()
-    ledger.record_launch(run_status.LedgerEntry("i-1", "g4dn.xlarge", "pmc", "score", 5.0, 2.0))
-    again = run_status.CostLedger.from_json(ledger.to_json())
-    assert again.entries == ledger.entries
-    assert again.cap_usd == 50.0
+def test_a_chunk_is_finished_only_when_its_last_table_exists(tmp_path: Path) -> None:
+    folder = RunFolder(tmp_path)
+    folder.write_table(run_layout.LINKS, "chunk-0000", pl.DataFrame({"a": [1]}))
+    assert folder.finished_chunks(TABLES) == set()
+    folder.write_chunk(TABLES, "chunk-0001", _chunk_tables(1))
+    assert folder.finished_chunks(TABLES) == {"chunk-0001"}
 
 
 ###############################################################################
-# AWS policies and start-up scripts
+# Atomic writes and a simulated interruption
 
 
-def statements(policy: dict, sid: str) -> dict:
-    return next(s for s in policy["Statement"] if s["Sid"] == sid)
+def test_an_interruption_mid_chunk_leaves_no_finished_chunk_and_a_rerun_completes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = RunFolder(tmp_path)
+    real_write_atomic = api_cache.write_atomic
+    calls = {"n": 0}
+
+    def crash_on_the_third_file(path: Path, data: bytes) -> None:
+        calls["n"] += 1
+        if calls["n"] == 3:
+            # The crash happens after the temporary file is written and before it is renamed
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.with_suffix(path.suffix + ".tmp").write_bytes(data[: len(data) // 2])
+            raise KeyboardInterrupt
+        real_write_atomic(path, data)
+
+    monkeypatch.setattr(api_cache, "write_atomic", crash_on_the_third_file)
+    with pytest.raises(KeyboardInterrupt):
+        folder.write_chunk(TABLES, "chunk-0000", _chunk_tables(0))
+
+    # The marker table never appeared, so the chunk is not finished; a half file is only a .tmp
+    assert folder.finished_chunks(TABLES) == set()
+    assert not folder.path(run_layout.FETCH, "chunk-0000").exists()
+    assert len(list(tmp_path.rglob("*.tmp"))) == 1
+
+    # The rerun deletes leftovers, redoes the chunk and ends with identical, complete files
+    monkeypatch.setattr(api_cache, "write_atomic", real_write_atomic)
+    assert folder.remove_unfinished_files() == 1
+    folder.write_chunk(TABLES, "chunk-0000", _chunk_tables(0))
+    assert folder.finished_chunks(TABLES) == {"chunk-0000"}
+    assert folder.read_table(run_layout.LINKS)["article_id"].to_list() == ["0"]
+    assert list(tmp_path.rglob("*.tmp")) == []
 
 
-def test_worker_role_reads_papers_and_uses_only_the_run_bucket() -> None:
-    policy = aws_setup.worker_policy("run-bucket")
-    resources = [r for s in policy["Statement"] for r in s["Resource"]]
-    assert set(resources) == {
-        f"arn:aws:s3:::{b}{suffix}"
-        for b in (*aws_setup.PAPER_BUCKETS, "run-bucket")
-        for suffix in ("", "/*")
-    }
-    # Papers are read-only
-    assert statements(policy, "ReadPaperBuckets")["Action"] == ["s3:GetObject", "s3:ListBucket"]
-
-
-def test_orchestrator_role_is_limited_to_the_runs_resources() -> None:
-    policy = aws_setup.orchestrator_policy(
-        "run-bucket",
-        "123456789012",
-        "arn:aws:sns:us-east-1:123456789012:t",
-        "arn:aws:iam::1:role/w",
-    )
-    terminate = statements(policy, "TerminateOnlyTaggedServers")
-    assert terminate["Condition"]["StringEquals"] == {
-        "aws:ResourceTag/rsg-thread": aws.THREAD_TAG[1]
-    }
-    launch = statements(policy, "LaunchOnlyTaggedServers")
-    assert launch["Condition"]["StringEquals"] == {
-        "aws:RequestTag/rsg-thread": aws.THREAD_TAG[1]
-    }
-    assert statements(policy, "PassOnlyTheWorkerRole")["Resource"] == "arn:aws:iam::1:role/w"
-    assert statements(policy, "ReadRunKeys")["Resource"].endswith(
-        "parameter/rsg/full-processing/*"
-    )
-    assert (
-        statements(policy, "SendAlerts")["Resource"] == "arn:aws:sns:us-east-1:123456789012:t"
-    )
-    # Only describe-style actions may use a wildcard resource
-    for statement in policy["Statement"]:
-        if statement["Resource"] == "*":
-            assert all("Describe" in a or "Get" in a for a in statement["Action"])
-
-
-def test_launch_plan_names_every_resource_and_the_cap() -> None:
-    plan = "\n".join(aws_setup.plan_steps(10.0, "a@b.org"))
-    for expected in (
-        "bucket",
-        aws.WORKER_PROFILE,
-        aws.ORCHESTRATOR_PROFILE,
-        aws_setup.TOPIC_NAME,
-        "$10",
-        "Parameter Store",
-        "orchestrator",
-        aws_setup.IDLE_ALARM_NAME,
-    ):
-        assert expected in plan
-
-
-def test_worker_script_sets_a_shutdown_timer_and_installs_before_running() -> None:
-    script = aws.worker_script("b", "polars boto3", "python -m job", watchdog_minutes=90)
-    lines = script.splitlines()
-    assert lines[1] == "shutdown -h +90"
-    assert script.index("uv pip install polars boto3") < script.index("python -m job")
-    assert script.rstrip().endswith("shutdown -h now")
-
-
-def test_orchestrator_script_runs_as_a_restarting_service() -> None:
-    script = aws.orchestrator_script("run-bucket", "polars")
-    assert "Restart=on-failure" in script
-    assert "RSG_OUTPUTS_NAME=armm-inferred-full" in script
-    assert "--bucket run-bucket" in script
-    assert f"shutdown -h +{aws.ORCHESTRATOR_WATCHDOG_MINUTES}" in script
-
-
-def git(repo: Path, *arguments: str) -> None:
-    subprocess.run(["git", *arguments], cwd=repo, check=True, capture_output=True)
-
-
-def test_code_check_refuses_uncommitted_and_unpushed_code(tmp_path: Path) -> None:
-    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
-    git(tmp_path, "init", "--bare", str(remote))
-    git(tmp_path, "init", str(repo))
-    git(repo, "config", "user.email", "t@example.org")
-    git(repo, "config", "user.name", "T")
-    (repo / "rs_graph").mkdir()
-    (repo / "rs_graph" / "a.py").write_text("x = 1\n")
-    git(repo, "add", ".")
-    git(repo, "commit", "-m", "first")
-    git(repo, "remote", "add", "origin", str(remote))
-    # Committed but not pushed
-    with pytest.raises(RuntimeError, match="not pushed"):
-        aws.check_code_is_pushed(repo)
-    git(repo, "push", "origin", "HEAD:main")
-    git(repo, "fetch", "origin")
-    assert len(aws.check_code_is_pushed(repo)) == 40
-    # Edited but not committed
-    (repo / "rs_graph" / "a.py").write_text("x = 2\n")
-    with pytest.raises(RuntimeError, match="Uncommitted"):
-        aws.check_code_is_pushed(repo)
+def test_read_table_stacks_chunks_in_order_and_skips_empty_ones(tmp_path: Path) -> None:
+    folder = RunFolder(tmp_path)
+    folder.write_table("pairs", "chunk-0001", pl.DataFrame({"a": [2]}))
+    folder.write_table("pairs", "chunk-0000", pl.DataFrame({"a": [1]}))
+    folder.write_table("pairs", "chunk-0002", pl.DataFrame())
+    assert folder.read_table("pairs")["a"].to_list() == [1, 2]
+    assert folder.read_table("never-written").is_empty()
 
 
 ###############################################################################
-# Secrets
+# The chunk runner: skip-done, write on arrival, failures left for the next run
 
 
-def test_redact_hides_known_secrets_and_key_shapes() -> None:
-    text = "token ghp_" + "a" * 36 + " and my-secret-key-123 and github_pat_" + "B" * 30
-    cleaned = run_secrets.redact(text, ["my-secret-key-123"])
-    assert "ghp_" not in cleaned and "my-secret-key-123" not in cleaned
-    assert "github_pat_" not in cleaned
-    assert cleaned.count(run_secrets.REDACTED) == 3
+class FakeFuture:
+    def __init__(self, outcome: Any) -> None:
+        self.outcome = outcome
+
+    def result(self) -> Any:
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
 
 
-def test_push_secrets_reports_names_and_sizes_only() -> None:
-    ssm = MagicMock()
-    sizes = run_secrets.push_secrets({"github-tokens": "very-secret-value"}, ssm)
-    assert sizes == {"github-tokens": len("very-secret-value")}
-    assert "very-secret-value" not in str(sizes)
-    call = ssm.put_parameter.call_args.kwargs
-    assert call["Type"] == "SecureString"
-    assert call["Name"] == "/rsg/full-processing/github-tokens"
+class FakeTask:
+    """Stands in for a Prefect task: `submit` returns a future that is already done."""
 
+    def __init__(self, fails_on: set[str]) -> None:
+        self.fails_on = fails_on
+        self.submitted: list[str] = []
 
-def test_push_secrets_refuses_a_value_too_big_for_a_parameter() -> None:
-    with pytest.raises(ValueError, match="4096"):
-        run_secrets.push_secrets({"github-tokens": "x" * 5000}, MagicMock())
-
-
-def test_secret_sources_reads_the_three_files(tmp_path: Path) -> None:
-    (tmp_path / "gh.yml").write_text("gh")
-    (tmp_path / "oa.yml").write_text("oa")
-    (tmp_path / ".env").write_text("SEMANTIC_SCHOLAR_API_KEY=abc\n")
-    secrets = run_secrets.secret_sources(
-        tmp_path / "gh.yml", tmp_path / "oa.yml", tmp_path / ".env"
-    )
-    assert secrets == {
-        "github-tokens": "gh",
-        "open-alex-tokens": "oa",
-        "semantic-scholar-key": "abc",
-    }
-
-
-###############################################################################
-# The orchestrator's small calculations
-
-
-def test_evenly_split_deals_in_turn_and_drops_empty_groups() -> None:
-    assert orchestrator.evenly_split(["a", "b", "c", "d", "e"], 2) == [
-        ["a", "c", "e"],
-        ["b", "d"],
-    ]
-    assert orchestrator.evenly_split(["a"], 4) == [["a"]]
-
-
-def test_gpu_server_count_is_between_one_and_four() -> None:
-    assert orchestrator.gpu_server_count(10) == 1
-    assert orchestrator.gpu_server_count(650_000) == 4
-    assert orchestrator.gpu_server_count(10_000_000) == 4
-
-
-def test_watchdog_is_one_and_a_half_times_the_estimate_up_to_a_day() -> None:
-    assert orchestrator.watchdog_hours(2) == 3
-    assert orchestrator.watchdog_hours(40) == 24
-
-
-def test_fetch_failure_rate() -> None:
-    assert (
-        orchestrator.fetch_failure_rate(pl.DataFrame({"fetch_ok": [True, True, False, True]}))
-        == 0.25
-    )
-    assert (
-        orchestrator.fetch_failure_rate(
-            pl.DataFrame({"fetch_ok": []}, schema={"fetch_ok": pl.Boolean})
+    def submit(self, **arguments: Any) -> FakeFuture:
+        name = arguments["name"]
+        self.submitted.append(name)
+        return FakeFuture(
+            RuntimeError("worker died") if name in self.fails_on else name.upper()
         )
-        == 0
+
+
+def test_run_chunks_writes_each_result_and_counts_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        pipeline, "wait", lambda futures, timeout: SimpleNamespace(done=set(futures))
     )
-
-
-def test_vcpu_budget_refuses_what_does_not_fit() -> None:
-    budget = orchestrator.VcpuBudget(32)
-    assert budget.try_acquire(16) and budget.try_acquire(16)
-    assert not budget.try_acquire(4)
-    budget.release(16)
-    assert budget.try_acquire(4)
-
-
-def test_every_source_has_a_fetch_plan() -> None:
-    from rs_graph.sources.armm_inferred import sources
-
-    assert set(orchestrator.FETCH_PLANS) == set(sources.SOURCES)
-    assert (
-        json.loads(orchestrator.RunConfig(sources=["pmc"], cap_usd=1).to_json())["cap_usd"] == 1
+    task = FakeTask(fails_on={"b"})
+    written: dict[str, str] = {}
+    n_failed = pipeline._run_chunks(
+        task,
+        {name: {"name": name} for name in "abc"},
+        max_in_flight=2,
+        on_result=written.__setitem__,
     )
+    assert n_failed == 1
+    assert written == {"a": "A", "c": "C"}
+
+
+def test_a_rerun_only_does_the_chunks_without_a_marker(tmp_path: Path) -> None:
+    folder = RunFolder(tmp_path)
+    chunks = {"chunk-0000": 0, "chunk-0001": 1, "chunk-0002": 2}
+    folder.write_chunk(TABLES, "chunk-0001", _chunk_tables(1))
+    todo = pipeline._chunks_still_to_do(folder, TABLES, chunks)
+    assert list(todo) == ["chunk-0000", "chunk-0002"]
+
+
+###############################################################################
+# The lookup stage restarts where it stopped
+
+
+def test_lookups_resume_after_an_interruption_without_repeating_finished_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = sources.SOURCES["chemrxiv"]
+    folder = RunFolder(tmp_path)
+    linking = pl.DataFrame({"article_id": ["a", "b", "c"]})
+    folder.write_table(run_layout.ARTICLES_WITH_LINKS, "chunk-0000", linking)
+    folder.write_table(
+        run_layout.LINKS, "chunk-0000", pl.DataFrame({"article_id": ["a", "b", "c"]})
+    )
+    folder.write_table(
+        run_layout.FETCH, "chunk-0000", pl.DataFrame({"article_id": ["a", "b", "c"]})
+    )
+    seen: list[str] = []
+
+    def fake_enrich_tables(source, frame, links_df, fetch_df, settings):
+        article = frame["article_id"][0]
+        seen.append(article)
+        if article == "b" and len(seen) == 2:
+            raise KeyboardInterrupt
+        return enrich.EnrichResult(
+            pairs=pl.DataFrame({"article_id": [article]}),
+            armm_inputs=pl.DataFrame({"pair_id": [article], "text": ["t"]}),
+            responses=pl.DataFrame({"key": [article]}),
+        )
+
+    monkeypatch.setattr(enrich, "enrich_tables", fake_enrich_tables)
+    settings = enrich.EnrichSettings()
+    with pytest.raises(KeyboardInterrupt):
+        pipeline._lookup_stage(source, folder, settings, chunk_articles=1)
+    assert folder.finished_chunks(run_layout.LOOKUP_STAGE_TABLES) == {"chunk-0000"}
+
+    pipeline._lookup_stage(source, folder, settings, chunk_articles=1)
+    assert seen == ["a", "b", "b", "c"]
+    assert folder.read_table(run_layout.PAIRS)["article_id"].to_list() == ["a", "b", "c"]
+
+
+###############################################################################
+# Scoring and the hand-off to ingestion
+
+
+def test_score_texts_scores_in_order_across_batches() -> None:
+    def classifier(texts: list[str]) -> list[dict[str, Any]]:
+        return [{"label": "match" if "x" in t else "no-match", "score": 0.5} for t in texts]
+
+    texts = ["x"] * 100 + ["y"] * 3
+    labels, scores = scoring.score_texts(classifier, texts)
+    assert labels == ["match"] * 100 + ["no-match"] * 3
+    assert scores == [0.5] * 103
+
+
+def test_get_dataset_returns_only_new_pairs_over_the_cutoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results = pl.DataFrame(
+        {
+            "status": ["scored", "scored", "scored", "scoring_failed"],
+            "armm_label": ["match", "match", "no-match", None],
+            "armm_confidence": [0.99999, 0.9, None, None],
+            "in_rs_graph": [False, False, False, False],
+            "repo_url": ["https://github.com/o/a", "https://github.com/o/b", "u", "v"],
+            "primary_doi": ["10.1/a", "10.1/b", "10.1/c", "10.1/d"],
+            "alternate_doi": [None, None, None, None],
+        },
+        schema_overrides={"alternate_doi": pl.String},
+    )
+    folder = RunFolder(tmp_path)
+    folder.write_table(".", "results", results)
+    monkeypatch.setattr(
+        sources.SOURCES["chemrxiv"].__class__, "run_folder", lambda self, name: folder
+    )
+    out = dataset.get_dataset("chemrxiv")
+    assert [p.paper_doi for p in out.successful_results] == ["10.1/a"]

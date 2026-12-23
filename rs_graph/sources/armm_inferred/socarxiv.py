@@ -53,5 +53,5 @@ SOURCE = extract.Source(
     read=read,
     workers=4,
     published_dois=published_dois,
-    shard_size=12_000,
+    chunk_size=1000,
 )

@@ -45,6 +45,7 @@ def _get_basic_gpu_cluster_config(
     use_coiled: bool,
     coiled_region: str,
     keepalive: str = "2m",
+    n_workers: int = 6,
 ) -> dict:
     return {
         "keepalive": keepalive,
@@ -53,7 +54,7 @@ def _get_basic_gpu_cluster_config(
         # Fixed (non-adaptive) fleet: keep GPUs always-on rather than autoscaling.
         # Repeated spin-up/down costs money and adds scale-up lag at the start of
         # each matching phase; a steady fleet avoids both.
-        "n_workers": [6, 6],
+        "n_workers": [n_workers, n_workers],
         "spot_policy": "spot_with_fallback",
         "local": not use_coiled,
         "region": coiled_region,

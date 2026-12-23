@@ -135,6 +135,7 @@ SOURCE = extract.Source(
     read=read,
     workers=16,
     published_dois=published_dois,
-    # About 1,100 linking articles per 50,000, so a shard is a small enrich unit
-    shard_size=50_000,
+    # About 2,000 articles per chunk: small enough to redo cheaply, large enough to be efficient
+    chunk_size=2000,
+    reads_from_s3=True,
 )

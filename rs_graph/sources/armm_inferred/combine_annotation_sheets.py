@@ -15,8 +15,8 @@ from pathlib import Path
 import polars as pl
 
 from . import annotation_sheet, sources
-from .enrich import DEFAULT_SEED
 from .extract import DATA_ROOT
+from .sample_frames import SEED
 
 ###############################################################################
 
@@ -25,7 +25,7 @@ SHEET_NAME = "eva-annotation-armm-inferred-combined.csv"
 KEY_NAME = "eva-annotation-armm-inferred-combined-key.csv"
 
 
-def combine(out_dir: Path = OUT_DIR, seed: int = DEFAULT_SEED) -> pl.DataFrame:
+def combine(out_dir: Path = OUT_DIR, seed: int = SEED) -> pl.DataFrame:
     """Write the combined sheet and key; return the combined sheet."""
     sheet_path, key_path = out_dir / SHEET_NAME, out_dir / KEY_NAME
     if sheet_path.exists() or key_path.exists():

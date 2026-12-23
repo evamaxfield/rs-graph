@@ -120,7 +120,8 @@ def meca_source(name: str, bucket: str, article_url: str) -> extract.Source:
         read=read,
         workers=32,
         published_dois=published_dois_for(name),
-        shard_size=25_000,
+        chunk_size=1000,
+        reads_from_s3=True,
     )
 
 

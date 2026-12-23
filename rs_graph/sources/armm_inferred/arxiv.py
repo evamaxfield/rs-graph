@@ -208,8 +208,9 @@ SOURCE = extract.Source(
     article_url="https://arxiv.org/abs/{article_id}",
     list_articles=list_articles,
     read_in_bulk=read_in_bulk,
-    workers=12,
+    workers=1,
     published_dois=published_dois,
-    # A shard is 100 tars, about 235,000 papers
-    shard_size=100,
+    # One chunk is one bulk tar (about 2,350 papers), read by one process
+    chunk_size=1,
+    reads_from_s3=True,
 )

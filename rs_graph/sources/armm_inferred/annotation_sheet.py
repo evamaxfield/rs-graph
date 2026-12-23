@@ -27,12 +27,12 @@ from typing import Any
 
 import polars as pl
 
-from .enrich import ARMM_THRESHOLD, DEFAULT_SEED
+from .enrich import ARMM_THRESHOLD
 from .extract import DATA_ROOT
+from .sample_frames import SEED
 
 ###############################################################################
 
-SEED = DEFAULT_SEED
 # (name, low, high, rows): each draws `rows` rows from confidence in [low, high)
 SUB_BANDS = [
     ("0.95-0.99", 0.95, 0.99, 17),
