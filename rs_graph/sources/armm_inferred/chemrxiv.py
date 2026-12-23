@@ -18,7 +18,6 @@ import polars as pl
 
 from . import api_cache, documents, extract, http_fetch
 from .api_cache import LookupResult
-from .http_fetch import ObjectUrls
 
 ###############################################################################
 
@@ -27,6 +26,8 @@ CROSSREF_URL = "https://api.crossref.org/prefixes/10.26434/works"
 CROSSREF_ROWS = 1000
 VERSION_SUFFIX_PATTERN = re.compile(r"(?:\.v|-v|/v)(\d+)$")
 JATS_TAG_PATTERN = re.compile(r"<[^>]+>")
+# Crossref asks polite clients for well under 50 requests a second
+CROSSREF_LIMITER = http_fetch.RateLimiter(per_second=10)
 
 
 def strip_version_suffix(doi: str) -> str:
@@ -70,7 +71,7 @@ def list_articles(cache_dir: Path) -> pl.DataFrame:
     )
 
 
-def fetch(row: dict[str, Any], object_urls: ObjectUrls) -> bytes | None:
+def fetch(row: dict[str, Any]) -> bytes | None:
     """Return the abstract held in the frame as the document."""
     return row["abstract"].encode() if row.get("abstract") else None
 
@@ -93,7 +94,9 @@ def _crossref_relation(base_doi: str) -> dict[str, Any]:
     ]
     record: dict[str, Any] = {}
     for doi in candidates:
-        response = http_fetch.get_with_retries(f"https://api.crossref.org/works/{doi}")
+        response = http_fetch.get_with_retries(
+            f"https://api.crossref.org/works/{doi}", limiter=CROSSREF_LIMITER
+        )
         if response is None:
             continue
         message = response.json()["message"]

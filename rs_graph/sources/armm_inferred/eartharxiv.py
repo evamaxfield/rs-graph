@@ -10,6 +10,7 @@ Outputs and run scripts live in research/rs-graph-eartharxiv/.
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from pathlib import Path
@@ -18,7 +19,6 @@ from typing import Any
 import polars as pl
 
 from . import api_cache, documents, extract, http_fetch, links
-from .http_fetch import ObjectUrls
 
 ###############################################################################
 
@@ -40,10 +40,15 @@ def _pdf_urls(record: dict[str, Any]) -> list[str]:
 
 
 def article_row(record: dict[str, Any]) -> dict[str, Any]:
-    """Return one frame row from an API record: its IDs, PDF URLs and supplementary URLs."""
+    """Return one frame row from an API record: its IDs, PDF URLs and supplementary URLs.
+
+    `api_published_doi` is the record's `doi` field, the DOI of the published article. It is
+    kept in the frame so the published-DOI lookup needs no second pass over the API.
+    """
     return {
         "article_id": str(record["pk"]),
         "source_doi": documents.clean_doi(record.get("preprint_doi")),
+        "api_published_doi": documents.clean_doi(record.get("doi")),
         "pdf_urls": _pdf_urls(record),
         "supplementary_urls": [
             s.get("url") or "" for s in record.get("supplementary_files") or []
@@ -66,11 +71,17 @@ def _all_api_records() -> list[dict[str, Any]]:
 
 
 def list_articles(cache_dir: Path) -> pl.DataFrame:
-    """Return every EarthArXiv preprint from the API, with its PDF and supplementary URLs."""
-    return pl.DataFrame([article_row(record) for record in _all_api_records()])
+    """Return every EarthArXiv preprint, with its PDF and supplementary URLs.
+
+    The saved copy of the API (cache/api_preprints.json) is read first; the API is only paged
+    through when there is no saved copy.
+    """
+    saved_path = cache_dir / "api_preprints.json"
+    records = json.loads(saved_path.read_text()) if saved_path.exists() else _all_api_records()
+    return pl.DataFrame([article_row(record) for record in records])
 
 
-def fetch(row: dict[str, Any], object_urls: ObjectUrls) -> bytes | None:
+def fetch(row: dict[str, Any]) -> bytes | None:
     """Fetch the current PDF; a newer file version that is not public yet falls back."""
     for pdf_url in row.get("pdf_urls") or []:
         response = http_fetch.get_with_retries(pdf_url)
@@ -93,31 +104,30 @@ def read(row: dict[str, Any], data: bytes | None) -> documents.Paper | None:
 def published_dois(
     rows: list[dict[str, Any]], cache: Path, responses: list[dict[str, Any]]
 ) -> dict[str, str | None]:
-    """Read the published DOI each preprint's Janeway API record carries (`doi`)."""
-    folder = cache / "published_doi" / "janeway_api"
-    wanted = {r["article_id"] for r in rows}
-    result: dict[str, str | None] = {}
-    records: dict[str, dict[str, Any]] = {}
-    # The API is only paged through when some wanted record is not cached yet
-    if not all((folder / f"{pk}.json").exists() for pk in wanted):
-        records = {
-            str(record["pk"]): record
-            for record in _all_api_records()
-            if str(record["pk"]) in wanted
-        }
-    for pk in sorted(wanted):
-        if pk not in records and not (folder / f"{pk}.json").exists():
-            continue
+    """Read the published DOI each preprint's Janeway API record carries (`doi`).
+
+    The frame holds that field (`api_published_doi`), so no API call is made here; the answer
+    is still saved in the cache and the response table like every other lookup.
+    """
+
+    def record_published_doi(row: dict[str, Any]) -> api_cache.LookupResult:
+        pk = row["article_id"]
+
+        def read_from_frame() -> dict[str, Any]:
+            if "api_published_doi" not in row:
+                raise ValueError("the frame has no api_published_doi column")
+            return {"pk": pk, "doi": row["api_published_doi"]}
+
         ok, record = api_cache.cached_api_call(
             "janeway_api",
             pk,
-            folder,
-            lambda pk=pk: {k: v for k, v in records[pk].items() if k in ("pk", "doi")},
+            cache / "published_doi" / "janeway_api",
+            read_from_frame,
             responses,
         )
-        if ok:
-            result[pk] = documents.clean_doi(record.get("doi"))
-    return result
+        return api_cache.LookupResult(ok, documents.clean_doi(record["doi"]) if ok else None)
+
+    return api_cache.run_lookups(rows, record_published_doi, 1, "EarthArXiv published DOIs")
 
 
 SOURCE = extract.Source(

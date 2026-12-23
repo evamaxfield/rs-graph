@@ -1,20 +1,21 @@
-"""HTTP for the readers and lookups: one retrying GET, a shared rate limiter, OSF downloads
-and ranged reads of S3 objects through presigned URLs.
+"""HTTP for the readers and lookups: one retrying GET, a shared rate limiter, and ranged reads
+of S3 objects.
 
-Runs on the fetch instance as well as on the Mac, so it imports only `requests`, `fsspec` and
-the standard library.
+Runs on the fetch servers as well as on the Mac, so it imports only `requests`, `fsspec`,
+`boto3`, `backoff` and the standard library.
 """
 
 from __future__ import annotations
 
 import threading
 import time
-from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
 
+import backoff
+import boto3
 import fsspec
 import requests
+from botocore.config import Config
 
 ###############################################################################
 
@@ -23,28 +24,22 @@ HTTP_TIMEOUT_SECONDS = 60
 # Statuses that mean "this file is not public (or is gone)", so there is nothing to retry
 NOT_PUBLIC_STATUSES = (403, 404)
 
-# OSF (PsyArXiv, SocArXiv) serves files and a JSON API, both with a strict rate limit
-OSF_BATCH = 50
-OSF_DOWNLOAD = "https://osf.io/download/{file_id}/"
-OSF_FILES = "https://files.osf.io/v1/resources/{preprint_id}/providers/osfstorage/{file_id}"
-OSF_TIMEOUT_SECONDS = 120
-OSF_MAX_FILE_BYTES = 80_000_000
-OSF_RATE_LIMIT_PAUSE_SECONDS = 90.0
-
-# One thread-safe filesystem for every ranged read. `encoded=True` stops fsspec from
-# re-encoding the signature in a presigned URL's query string, which would break it.
-HTTP_FILESYSTEM = fsspec.filesystem("http", encoded=True)
+S3_REGION = "us-east-1"
+# Seconds a just-in-time presigned URL stays valid; it only has to outlive one object's reads
+PRESIGNED_URL_SECONDS = 3600
 S3_RANGE_BLOCK_BYTES = 1 << 18
-DOWNLOAD_CHUNK_BYTES = 1 << 22
-
-# Presigned URLs for the objects an instance may read, keyed "bucket/key"
-ObjectUrls = dict[str, str]
+# `encoded=True` stops fsspec from re-encoding the signature in a presigned URL's query string
+HTTP_FILESYSTEM = fsspec.filesystem("http", encoded=True)
 
 # Each thread keeps its own requests session (sessions are not safely shared across threads)
 _THREAD_LOCAL = threading.local()
 
 ###############################################################################
 # Plain requests: a session per thread, a rate limiter, and one retrying GET
+
+
+class TransientHttpError(requests.RequestException):
+    """A response worth trying again: a rate limit (429) or a server error (5xx)."""
 
 
 def thread_session() -> requests.Session:
@@ -91,121 +86,71 @@ def get_with_retries(
     """GET a URL, retrying network errors, server errors (5xx) and rate limits (429).
 
     Returns None when the server says the file is not public (`not_public_statuses`). Any other
-    client error raises. Raises RuntimeError when every try failed. A shared `limiter` spaces
-    out requests across threads and is pushed back after a 429; without one, a 429 just waits.
+    client error raises `requests.HTTPError`. When every try failed the last error is raised
+    (a `requests.RequestException`). A shared `limiter` spaces out requests across threads and
+    is pushed back after a 429; without one, a 429 just waits.
     """
-    for _ in range(tries):
+
+    def get_once() -> requests.Response | None:
         if limiter is not None:
             limiter.wait()
-        try:
-            response = thread_session().get(url, params=params, timeout=timeout)
-        except requests.RequestException:
-            time.sleep(error_wait_seconds)
-            continue
+        response = thread_session().get(url, params=params, timeout=timeout)
         if response.status_code == 429:
             if limiter is not None:
                 limiter.pause(rate_limit_wait_seconds)
             else:
                 time.sleep(rate_limit_wait_seconds)
-            continue
+            raise TransientHttpError(f"429 rate limited: {url}")
         if response.status_code in not_public_statuses:
             return None
         if response.status_code >= 500:
-            time.sleep(error_wait_seconds)
-            continue
+            raise TransientHttpError(f"{response.status_code} server error: {url}")
         response.raise_for_status()
         return response
-    raise RuntimeError(f"GET failed after {tries} tries: {url}")
+
+    # Network errors and the transient statuses above are retried, waiting longer each time
+    retrying = backoff.on_exception(
+        backoff.expo,
+        (requests.ConnectionError, requests.Timeout, TransientHttpError),
+        max_tries=tries,
+        factor=error_wait_seconds,
+        jitter=None,
+        logger=None,
+    )
+    return retrying(get_once)()
 
 
 ###############################################################################
-# OSF
+# S3 objects, read in ranges (the server's IAM role signs each URL as it is opened)
 
 
-def download_osf_file(
-    file_id: str, limiter: RateLimiter, preprint_id: str | None = None, tries: int = 8
-) -> bytes | None:
-    """Download an OSF file within OSF's rate limit; None when it is gone or not public."""
-    # files.osf.io is where osf.io/download redirects, so going there halves the requests
-    url = (
-        OSF_FILES.format(preprint_id=preprint_id, file_id=file_id)
-        if preprint_id
-        else OSF_DOWNLOAD.format(file_id=file_id)
-    )
-    response = get_with_retries(
-        url,
-        limiter=limiter,
-        not_public_statuses=(401, 403, 404, 410),
-        tries=tries,
-        error_wait_seconds=10.0,
-        rate_limit_wait_seconds=OSF_RATE_LIMIT_PAUSE_SECONDS,
-        timeout=OSF_TIMEOUT_SECONDS,
-    )
-    if response is None:
-        return None
-    if len(response.content) > OSF_MAX_FILE_BYTES:
-        raise ValueError(f"file too large: {len(response.content)} bytes")
-    return response.content
+def s3_client() -> Any:
+    """Return an S3 client (credentials come from the environment or the server's IAM role)."""
+    return boto3.client("s3", region_name=S3_REGION)
 
 
-def osf_get_json(
-    url: str, limiter: RateLimiter, params: dict[str, Any] | None = None, tries: int = 6
-) -> dict[str, Any]:
-    """GET one OSF API page as JSON, pausing on 429 and retrying server errors."""
-    response = get_with_retries(
-        url,
-        params,
-        limiter=limiter,
-        not_public_statuses=(),
-        tries=tries,
-        rate_limit_wait_seconds=OSF_RATE_LIMIT_PAUSE_SECONDS,
-        timeout=OSF_TIMEOUT_SECONDS,
-    )
-    assert response is not None
-    return response.json()
+def open_s3_object(
+    bucket: str, key: str, size: int, requester_pays: bool = True
+) -> fsspec.spec.AbstractBufferedFile:
+    """Open one S3 object as a seekable file that reads with ranged GETs.
 
-
-###############################################################################
-# S3 objects, read through presigned URLs (the instance has no AWS credentials)
-
-
-def requester_pays_header(url: str) -> dict[str, str]:
-    """Return the header a requester-pays URL was signed with, which must be sent too."""
-    signed_headers = parse_qs(urlparse(url).query).get("X-Amz-SignedHeaders", [""])[0]
-    if "x-amz-request-payer" in signed_headers:
-        return {"x-amz-request-payer": "requester"}
-    return {}
-
-
-def open_s3_object(url: str, size: int) -> fsspec.spec.AbstractBufferedFile:
-    """Open one S3 object by presigned URL as a seekable file that reads with ranged GETs.
-
-    Giving the size stops fsspec from sending a HEAD request, which a presigned GET URL refuses.
+    A fresh presigned URL is made for each object, so it never expires mid-run (a role's
+    credentials rotate, and the URL is only used by this process). Giving the size stops fsspec
+    from sending a HEAD request, which a presigned GET URL refuses.
     """
-    return HTTP_FILESYSTEM.open(
-        url,
-        "rb",
-        size=size,
-        block_size=S3_RANGE_BLOCK_BYTES,
-        headers=requester_pays_header(url),
+    params: dict[str, Any] = {"Bucket": bucket, "Key": key}
+    if requester_pays:
+        params["RequestPayer"] = "requester"
+    client = boto3.client(
+        "s3",
+        region_name=S3_REGION,
+        config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
     )
-
-
-def download_url_to(url: str, destination: Path) -> None:
-    """Stream one whole object from a presigned URL to a file (via a .part file)."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    partial_path = destination.with_suffix(destination.suffix + ".part")
-    with requests.get(
-        url, headers=requester_pays_header(url), stream=True, timeout=600
-    ) as response:
-        response.raise_for_status()
-        with open(partial_path, "wb") as f:
-            for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_BYTES):
-                f.write(chunk)
-    partial_path.replace(destination)
-
-
-def upload_to_url(url: str, path: Path) -> None:
-    """PUT one file to a presigned upload URL."""
-    with open(path, "rb") as f:
-        requests.put(url, data=f, timeout=600).raise_for_status()
+    url = client.generate_presigned_url(
+        "get_object", Params=params, ExpiresIn=PRESIGNED_URL_SECONDS
+    )
+    # A requester-pays URL was signed with this header, so it must be sent too
+    headers = {"x-amz-request-payer": "requester"} if requester_pays else {}
+    return HTTP_FILESYSTEM.open(
+        url, "rb", size=size, block_size=S3_RANGE_BLOCK_BYTES, headers=headers
+    )

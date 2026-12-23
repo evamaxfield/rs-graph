@@ -15,7 +15,6 @@ import polars as pl
 
 from . import api_cache, documents, extract, http_fetch
 from .api_cache import LookupResult
-from .http_fetch import ObjectUrls
 
 ###############################################################################
 
@@ -55,7 +54,7 @@ def list_articles(cache_dir: Path) -> pl.DataFrame:
     )
 
 
-def fetch(row: dict[str, Any], object_urls: ObjectUrls) -> bytes | None:
+def fetch(row: dict[str, Any]) -> bytes | None:
     """Fetch one preprint's full-text XML."""
     response = http_fetch.get_with_retries(f"{REST_BASE_URL}/{row['article_id']}/fullTextXML")
     return response.content if response is not None and response.content.strip() else None
@@ -68,12 +67,12 @@ def read(row: dict[str, Any], data: bytes | None) -> documents.Paper | None:
 
 def _core_record(query: str) -> dict[str, Any]:
     """Return the first "core" record Europe PMC finds for a search query (empty if none)."""
-    response = http_fetch.thread_session().get(
+    response = http_fetch.get_with_retries(
         f"{REST_BASE_URL}/search",
-        params={"query": query, "format": "json", "resultType": "core", "pageSize": 1},
-        timeout=http_fetch.HTTP_TIMEOUT_SECONDS,
+        {"query": query, "format": "json", "resultType": "core", "pageSize": 1},
+        not_public_statuses=(),
     )
-    response.raise_for_status()
+    assert response is not None
     results = (response.json().get("resultList") or {}).get("result", [])
     return results[0] if results else {}
 

@@ -1,8 +1,9 @@
 """arXiv: LaTeX source, read from the bulk source tars on S3 (requester pays, us-east-1).
 
-arXiv publishes its source as about 5,000 tars. Each tar holds many submissions, and each
-submission is a gzip of a LaTeX source tar (or a single .tex, or a PDF). Tars have no index,
-so a tar is downloaded whole and scanned, and every sampled paper in it is read in one pass.
+arXiv publishes its source as about 14,000 tars. Each tar holds many submissions, and each
+submission is a gzip of a LaTeX source tar (or a single .tex, or a PDF). Tars have no index, so
+a tar is streamed through memory once and every paper in it (or every sampled paper, for the
+sample) is read in that one pass.
 The published DOI comes from the arXiv API's `arxiv:doi` field. Outputs and run scripts live
 in research/rs-graph-arxiv/.
 """
@@ -11,18 +12,18 @@ from __future__ import annotations
 
 import re
 import tarfile
-import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
+import backoff
+import botocore.exceptions
 import polars as pl
 
 from . import api_cache, documents, extract, http_fetch
-from .http_fetch import ObjectUrls
 
 ###############################################################################
 
@@ -51,67 +52,103 @@ def arxiv_id_from_member(name: str) -> str:
 
 
 def list_articles(cache_dir: Path) -> pl.DataFrame:
-    """Return one row per tar from the bulk-source manifest (cache/arXiv_src_manifest.xml).
+    """Return one row per bulk tar, from arXiv's manifest (cache/arXiv_src_manifest.xml).
 
-    Papers are only known once a tar is opened, so the full-run frame holds the tars.
+    The papers inside a tar are only known once it is opened (the manifest gives just the first
+    and last ID and a count), so a full run scans each listed tar whole: `whole_tar` marks the
+    row, and `read_in_bulk` then returns one result per paper it finds, with that paper's own
+    ID and DOI. `article_id` here is the tar's name, so a tar is also a unit of sharding.
     """
     root = ET.parse(cache_dir / "arXiv_src_manifest.xml").getroot()
-    rows = [
-        {
-            "article_id": f.findtext("filename"),
-            "source_doi": None,
-            "tar": f.findtext("filename"),
-        }
-        for f in root.findall("file")
-    ]
+    tar_names = sorted(f.findtext("filename") or "" for f in root.findall("file"))
     return pl.DataFrame(
-        rows, schema={"article_id": pl.String, "source_doi": pl.String, "tar": pl.String}
+        {
+            "article_id": tar_names,
+            "source_doi": [None] * len(tar_names),
+            "tar": tar_names,
+            "whole_tar": [True] * len(tar_names),
+        },
+        schema={
+            "article_id": pl.String,
+            "source_doi": pl.String,
+            "tar": pl.String,
+            "whole_tar": pl.Boolean,
+        },
     )
 
 
+def _read_member(member: tarfile.TarInfo, handle: IO[bytes] | None) -> documents.Paper | str:
+    """Read one tar member to a Paper, or return the error text for why it cannot be read."""
+    if member.size > documents.MAX_MEMBER_BYTES or handle is None:
+        return "member_unreadable"
+    files = [] if member.name.endswith(".pdf") else documents.latex_files(handle.read())
+    if not files:
+        return "no_latex_source"
+    return documents.read_latex(files)
+
+
+# A dropped connection mid-stream restarts the whole tar, which is the only safe thing to do
+@backoff.on_exception(
+    backoff.expo,
+    (botocore.exceptions.BotoCoreError, OSError, tarfile.ReadError),
+    max_tries=3,
+    factor=30,
+)
 def _scan_tar(
-    tar_name: str, wanted: dict[str, dict[str, Any]], object_urls: ObjectUrls
+    tar_name: str, wanted: dict[str, dict[str, Any]] | None
 ) -> list[extract.PaperResult]:
-    """Download one bulk tar, read each wanted paper in it, and report the ones not found."""
+    """Stream one bulk tar through memory and read its papers.
+
+    With `wanted` ({arXiv ID: frame row}, the sample path) only those papers are read and any
+    not found are reported. With `wanted=None` every paper in the tar is read and given a new
+    frame row of its own.
+    """
     results: list[extract.PaperResult] = []
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "src.tar"
-        http_fetch.download_url_to(object_urls[f"{ARXIV_BUCKET}/{tar_name}"], path)
-        with tarfile.open(path) as outer:
-            for member in outer:
-                arxiv_id = arxiv_id_from_member(member.name)
-                if not member.isfile() or arxiv_id not in wanted:
-                    continue
+    wanted = dict(wanted) if wanted is not None else None
+    # The tar is read as a stream (mode "r|"), so nothing is written to disk and only one
+    # member is in memory at a time
+    body = http_fetch.s3_client().get_object(
+        Bucket=ARXIV_BUCKET, Key=tar_name, RequestPayer="requester"
+    )["Body"]
+    with tarfile.open(fileobj=body, mode="r|") as outer:
+        for member in outer:
+            arxiv_id = arxiv_id_from_member(member.name)
+            if not member.isfile():
+                continue
+            if wanted is None:
+                row = {
+                    "article_id": arxiv_id,
+                    "source_doi": arxiv_doi(arxiv_id),
+                    "tar": tar_name,
+                }
+            elif arxiv_id in wanted:
                 row = wanted.pop(arxiv_id)
-                handle = outer.extractfile(member)
-                if member.size > documents.MAX_MEMBER_BYTES or handle is None:
-                    results.append((row, None, "member_unreadable"))
-                    continue
-                files = (
-                    [] if member.name.endswith(".pdf") else documents.latex_files(handle.read())
-                )
-                if not files:
-                    results.append((row, None, "no_latex_source"))
-                    continue
-                paper = documents.read_latex(files)
-                paper.doi = arxiv_doi(arxiv_id)
-                results.append((row, paper, None))
-    results.extend((row, None, "not_in_tar") for row in wanted.values())
+            else:
+                continue
+            read = _read_member(member, outer.extractfile(member))
+            if isinstance(read, str):
+                results.append((row, None, read))
+            else:
+                read.doi = arxiv_doi(arxiv_id)
+                results.append((row, read, None))
+    if wanted:
+        results.extend((row, None, "not_in_tar") for row in wanted.values())
     return results
 
 
-def read_in_bulk(
-    rows: list[dict[str, Any]], object_urls: ObjectUrls, workers: int
-) -> Iterator[extract.PaperResult]:
-    """Download each tar once and read every framed paper in it, tars in parallel."""
-    by_tar: dict[str, dict[str, dict[str, Any]]] = {}
+def read_in_bulk(rows: list[dict[str, Any]], workers: int) -> Iterator[extract.PaperResult]:
+    """Read every framed tar once, tars in parallel, and yield one result per paper."""
+    whole_tars = {row["tar"] for row in rows if row.get("whole_tar")}
+    wanted_by_tar: dict[str, dict[str, dict[str, Any]]] = {}
     for row in rows:
-        by_tar.setdefault(row["tar"], {})[str(row["article_id"])] = row
+        if not row.get("whole_tar"):
+            wanted_by_tar.setdefault(row["tar"], {})[str(row["article_id"])] = row
+    jobs: list[tuple[str, dict[str, dict[str, Any]] | None]] = [
+        *((tar, None) for tar in sorted(whole_tars)),
+        *wanted_by_tar.items(),
+    ]
     with ProcessPoolExecutor(max_workers=workers) as executor:
-        futures = [
-            executor.submit(_scan_tar, tar, wanted, object_urls)
-            for tar, wanted in by_tar.items()
-        ]
+        futures = [executor.submit(_scan_tar, tar, wanted) for tar, wanted in jobs]
         for done, future in enumerate(as_completed(futures), start=1):
             print(f"[{done}/{len(futures)}] tars read", flush=True)
             yield from future.result()
@@ -125,8 +162,8 @@ ARXIV_API_RATE_LIMIT_WAIT_SECONDS = 30
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
 
 
-def _arxiv_api_entries(batch: list[str]) -> dict[str, str]:
-    """Return each ID's raw Atom entry (an empty string when arXiv has none)."""
+def _arxiv_api_entries(batch: list[str]) -> list[dict[str, str]]:
+    """Return each ID's raw Atom entry in a `{"entry": text}` dict ("" when arXiv has none)."""
     response = http_fetch.get_with_retries(
         ARXIV_API_URL,
         {"id_list": ",".join(batch), "max_results": len(batch)},
@@ -134,51 +171,35 @@ def _arxiv_api_entries(batch: list[str]) -> dict[str, str]:
         rate_limit_wait_seconds=ARXIV_API_RATE_LIMIT_WAIT_SECONDS,
     )
     assert response is not None
-    found = dict.fromkeys(batch, "")
+    entries = dict.fromkeys(batch, "")
     for entry in ET.fromstring(response.content).findall("atom:entry", ATOM_NS):
         entry_id = (entry.findtext("atom:id", "", ATOM_NS) or "").split("/abs/")[-1]
-        found[re.sub(r"v\d+$", "", entry_id)] = ET.tostring(entry, encoding="unicode")
-    return found
+        entries[re.sub(r"v\d+$", "", entry_id)] = ET.tostring(entry, encoding="unicode")
+    # arXiv asks for one request every three seconds
+    time.sleep(ARXIV_API_DELAY_SECONDS)
+    return [{"entry": entries[arxiv_id]} for arxiv_id in batch]
 
 
 def published_dois(
     rows: list[dict[str, Any]], cache: Path, responses: list[dict[str, Any]]
 ) -> dict[str, str | None]:
     """Look up the journal DOI arXiv records for each paper, a batch of IDs per request."""
-    folder = cache / "published_doi" / "arxiv_api"
-    ids = sorted({r["article_id"] for r in rows})
-    result: dict[str, str | None] = {}
-    uncached_ids = [i for i in ids if not (folder / f"{api_cache.safe_name(i)}.json").exists()]
-    entries: dict[str, str] = {}
-    for start in range(0, len(uncached_ids), ARXIV_API_BATCH):
-        batch = uncached_ids[start : start + ARXIV_API_BATCH]
-        try:
-            entries.update(_arxiv_api_entries(batch))
-        except api_cache.LOOKUP_ERRORS as error:
-            responses.extend(
-                api_cache.response_row(
-                    "arxiv_api", i, False, api_cache.error_text(error), "", None
-                )
-                for i in batch
-            )
-        time.sleep(ARXIV_API_DELAY_SECONDS)
-    for arxiv_id in ids:
-        if arxiv_id in uncached_ids and arxiv_id not in entries:
-            continue
-        ok, data = api_cache.cached_api_call(
-            "arxiv_api",
-            arxiv_id,
-            folder,
-            lambda arxiv_id=arxiv_id: {"entry": entries[arxiv_id]},
-            responses,
+    answers = api_cache.cached_batch_call(
+        "arxiv_api",
+        sorted({r["article_id"] for r in rows}),
+        cache / "published_doi" / "arxiv_api",
+        _arxiv_api_entries,
+        responses,
+        ARXIV_API_BATCH,
+    )
+    return {
+        arxiv_id: documents.clean_doi(
+            ET.fromstring(answer["entry"]).findtext("arxiv:doi", None, ATOM_NS)
+            if answer["entry"]
+            else None
         )
-        if not ok:
-            continue
-        doi = None
-        if data["entry"]:
-            doi = ET.fromstring(data["entry"]).findtext("arxiv:doi", None, ATOM_NS)
-        result[arxiv_id] = documents.clean_doi(doi)
-    return result
+        for arxiv_id, answer in answers.items()
+    }
 
 
 SOURCE = extract.Source(
@@ -189,4 +210,6 @@ SOURCE = extract.Source(
     read_in_bulk=read_in_bulk,
     workers=12,
     published_dois=published_dois,
+    # A shard is 100 tars, about 235,000 papers
+    shard_size=100,
 )

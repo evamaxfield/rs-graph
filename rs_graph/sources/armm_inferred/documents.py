@@ -8,7 +8,6 @@ bytes (or an open file) come from the source adapters.
 from __future__ import annotations
 
 import gzip
-import importlib
 import io
 import re
 import tarfile
@@ -17,6 +16,7 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO
 
+import pymupdf
 from fsspec.spec import AbstractBufferedFile
 from lxml import etree
 
@@ -44,15 +44,17 @@ LinkWithContext = tuple[str, str]
 class Paper:
     """A paper read to text.
 
-    `hrefs` are the GitHub targets of real hyperlinks found in the file (as opposed to links
-    typed in the text), and `platform_links` are GitHub links the preprint server itself
-    records (such as OSF data links). Both are (url, context) pairs.
+    `hyperlinks` are the GitHub targets of real hyperlinks found in the file (as opposed to
+    links typed in the text), and `platform_links` are GitHub links the preprint server itself
+    records (such as OSF data links). Both are (url, context) pairs. `published_article_refs`
+    are the (id type, id) pairs of a JATS preprint's "published as" links.
     """
 
     text: str
-    hrefs: list[LinkWithContext] = field(default_factory=list)
+    hyperlinks: list[LinkWithContext] = field(default_factory=list)
     doi: str | None = None
     platform_links: list[LinkWithContext] = field(default_factory=list)
+    published_article_refs: list[tuple[str, str]] = field(default_factory=list)
 
 
 ###############################################################################
@@ -127,7 +129,7 @@ def read_jats(xml: bytes) -> Paper | None:
     if root is None:
         return None
     text = " ".join("".join(root.itertext()).split())
-    hrefs: list[LinkWithContext] = []
+    hyperlinks: list[LinkWithContext] = []
     doi: str | None = None
     for el in root.iter():
         if not isinstance(el.tag, str):
@@ -139,22 +141,23 @@ def read_jats(xml: bytes) -> Paper | None:
                 # The text of the parent element (usually the paragraph) is the link's context
                 enclosing_element = el.getparent() if el.getparent() is not None else el
                 enclosing_text = "".join(enclosing_element.itertext())
-                hrefs.append((value, context_around(enclosing_text, value)))
-    return Paper(text=text, hrefs=hrefs, doi=doi)
+                hyperlinks.append((value, context_around(enclosing_text, value)))
+    return Paper(
+        text=text,
+        hyperlinks=hyperlinks,
+        doi=doi,
+        published_article_refs=jats_published_article_refs(root),
+    )
 
 
-def jats_published_article_refs(xml: bytes) -> list[tuple[str, str]]:
-    """Return (id type, id) for each published-article link in a JATS preprint record.
+def jats_published_article_refs(root: Element) -> list[tuple[str, str]]:
+    """Return (id type, id) for each published-article link in a parsed JATS preprint record.
 
     JATS marks "this preprint was later published as X" with a
     `<related-article related-article-type="published-article">` element.
     """
-    if b"published-article" not in xml:
-        return []
     refs: list[tuple[str, str]] = []
-    for el in etree.fromstring(xml, parser=new_xml_parser()).iter():
-        if not isinstance(el.tag, str) or etree.QName(el).localname != "related-article":
-            continue
+    for el in root.iter("{*}related-article"):
         if el.get("related-article-type") != "published-article":
             continue
         href = next((v for k, v in el.attrib.items() if k.endswith("href")), None)
@@ -261,11 +264,8 @@ def read_pdf(data: bytes) -> Paper:
     A PDF link is a rectangle on the page with a target URL. The text block that overlaps the
     rectangle is that link's context.
     """
-    # pymupdf is only installed where PDFs are read (the fetch instance), so it is imported
-    # here by name, which keeps this module importable, and type-checkable, on the Mac
-    pymupdf = importlib.import_module("pymupdf")
     lines: list[str] = []
-    hrefs: list[LinkWithContext] = []
+    hyperlinks: list[LinkWithContext] = []
     with pymupdf.open(stream=data, filetype="pdf") as doc:
         for page in doc:
             blocks = [b for b in page.get_text("blocks", sort=True) if b[6] == 0]
@@ -279,8 +279,8 @@ def read_pdf(data: bytes) -> Paper:
                 enclosing_text = next(
                     (b[4] for b in blocks if pymupdf.Rect(b[:4]).intersects(rect)), ""
                 )
-                hrefs.append((uri, context_around(enclosing_text, uri)))
-    return Paper(text=join_lines(lines), hrefs=hrefs)
+                hyperlinks.append((uri, context_around(enclosing_text, uri)))
+    return Paper(text=join_lines(lines), hyperlinks=hyperlinks)
 
 
 ###############################################################################
@@ -291,33 +291,43 @@ R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 INSTR_HYPERLINK = re.compile(r'HYPERLINK\s+"([^"]+)"')
 
 
+def read_docx_relationships(
+    archive: zipfile.ZipFile, part: str, parser: etree.XMLParser
+) -> dict[str, str]:
+    """Return {relationship id: external URL} from the `.rels` file that belongs to one part."""
+    directory, _, file_name = part.rpartition("/")
+    rels_path = f"{directory}/_rels/{file_name}.rels"
+    if rels_path not in archive.namelist():
+        return {}
+    root = etree.fromstring(archive.read(rels_path), parser)
+    return {
+        rel.get("Id", ""): rel.get("Target", "")
+        for rel in root
+        if rel.get("TargetMode") == "External"
+    }
+
+
 def read_docx(data: bytes) -> Paper:
     """Read a Word file to text (body, footnotes, endnotes) and its GitHub hyperlinks.
 
     Word stores a link in one of two ways, and both are read:
-    - a `<w:hyperlink r:id="...">` element, whose target sits in `word/_rels/document.xml.rels`;
+    - a `<w:hyperlink r:id="...">` element, whose target sits in the part's own `.rels` file;
     - a "field code": an `instrText` holding `HYPERLINK "https://..."` (common in pasted links).
     python-docx would give neither field codes nor footnote text, so the XML is read directly.
     """
     lines: list[str] = []
-    hrefs: list[LinkWithContext] = []
+    hyperlinks: list[LinkWithContext] = []
     parser = new_xml_parser()
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         names = z.namelist()
-        # Relationship id -> target URL, for the first kind of link
-        relationship_targets: dict[str, str] = {}
-        if "word/_rels/document.xml.rels" in names:
-            rel_root = etree.fromstring(z.read("word/_rels/document.xml.rels"), parser)
-            relationship_targets = {
-                rel.get("Id", ""): rel.get("Target", "")
-                for rel in rel_root
-                if rel.get("TargetMode") == "External"
-            }
         parts = [
             "word/document.xml",
             *sorted(n for n in names if re.match(r"word/(foot|end)notes\.xml$", n)),
         ]
         for part in parts:
+            # Each part has its own relationship file, and its ids (rId1, rId2, ...) overlap
+            # the other parts', so a footnote's link is looked up in the footnote's own file
+            relationship_targets = read_docx_relationships(z, part, parser)
             root = etree.fromstring(z.read(part), parser)
             if root is None:
                 continue
@@ -334,12 +344,12 @@ def read_docx(data: bytes) -> Paper:
                     for instr in paragraph.iter(f"{W_NS}instrText")
                     for m in INSTR_HYPERLINK.finditer(instr.text or "")
                 ]
-                hrefs.extend(
+                hyperlinks.extend(
                     (target, context_around(text, target))
                     for target in targets
                     if "github" in target.lower()
                 )
-    return Paper(text=join_lines(lines), hrefs=hrefs)
+    return Paper(text=join_lines(lines), hyperlinks=hyperlinks)
 
 
 def read_pdf_or_docx(data: bytes) -> Paper | None:
