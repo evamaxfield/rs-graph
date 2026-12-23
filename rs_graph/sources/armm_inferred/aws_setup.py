@@ -68,8 +68,12 @@ def trust_policy() -> dict[str, Any]:
     }
 
 
-def worker_policy(run_bucket: str) -> dict[str, Any]:
-    """Return what a fetch or scoring server may do: read papers, use the run bucket."""
+def worker_policy(run_bucket: str, account_id: str) -> dict[str, Any]:
+    """Return what a fetch or scoring server may do.
+
+    It reads papers, uses the run bucket, and reads the two deploy keys it clones the code
+    with (and nothing else in Parameter Store).
+    """
     return {
         "Version": "2012-10-17",
         "Statement": [
@@ -85,6 +89,16 @@ def worker_policy(run_bucket: str) -> dict[str, Any]:
                 "Action": ["s3:GetObject", "s3:PutObject", "s3:ListBucket"],
                 "Resource": _bucket_arns(run_bucket),
             },
+            {
+                "Sid": "ReadDeployKeys",
+                "Effect": "Allow",
+                "Action": "ssm:GetParameter",
+                "Resource": [
+                    f"arn:aws:ssm:{REGION}:{account_id}:parameter"
+                    f"{run_secrets.PARAMETER_PREFIX}{name}"
+                    for name in run_secrets.DEPLOY_KEY_PARAMETERS
+                ],
+            },
         ],
     }
 
@@ -97,7 +111,7 @@ def orchestrator_policy(
     return {
         "Version": "2012-10-17",
         "Statement": [
-            *worker_policy(run_bucket)["Statement"],
+            *worker_policy(run_bucket, account_id)["Statement"],
             {
                 "Sid": "ReadRunKeys",
                 "Effect": "Allow",
@@ -192,10 +206,13 @@ def plan_steps(cap_usd: float, alert_email: str) -> list[str]:
         f"Create SNS topic '{TOPIC_NAME}' and subscribe {alert_email} (it must confirm).",
         f"Create an AWS Budget '{BUDGET_NAME}' of ${cap_usd:.0f} on the run's tag, emailing at "
         f"{' and '.join(str(p) for p in BUDGET_ALERT_PERCENTS)}% of the cap.",
-        "Write the GitHub tokens, OpenAlex tokens and Semantic Scholar key to Parameter Store "
-        f"under {prefix} as encrypted values (names and sizes are printed, never values).",
-        "Upload the pushed code commit, the RS-Graph check table, the ARMM weights, the run "
-        "config and each source's frame shards to the run bucket.",
+        "Write the GitHub tokens, OpenAlex tokens, Semantic Scholar key and the two read-only "
+        f"deploy keys to Parameter Store under {prefix} as encrypted values (names and sizes "
+        "are printed, never values). The worker role can read only the two deploy keys.",
+        "Record the pushed rs-graph commit in the run bucket, and upload the RS-Graph check "
+        "table, the ARMM weights, the run config and each source's frame shards. Servers "
+        f"clone rs-graph at that commit and sci-soft-models ({aws.SCI_SOFT_MODELS_REF}) over "
+        "SSH with the deploy keys, pinning github.com's host key, and delete the keys after.",
         f"Launch the orchestrator ({ORCHESTRATOR_INSTANCE_TYPE}, "
         f"{aws.ORCHESTRATOR_DISK_GB} GB, 14-day shutdown timer) as a systemd service.",
         f"Create a CloudWatch alarm '{IDLE_ALARM_NAME}' that stops the orchestrator when its "
@@ -297,11 +314,10 @@ def create_idle_alarm(orchestrator_id: str, topic_arn: str) -> None:
     )
 
 
-def launch_orchestrator(run_bucket: str, sci_soft_models_requirement: str) -> str:
+def launch_orchestrator(run_bucket: str) -> str:
     """Launch the orchestrator server and return its instance ID."""
-    packages = aws.ORCHESTRATOR_PACKAGES.format(sci_soft_models=sci_soft_models_requirement)
     return aws.launch(
-        aws.orchestrator_script(run_bucket, packages),
+        aws.orchestrator_script(run_bucket, aws.ORCHESTRATOR_PACKAGES),
         "rsg-fullrun-orchestrator",
         ORCHESTRATOR_INSTANCE_TYPE,
         aws.ORCHESTRATOR_PROFILE,
@@ -314,18 +330,19 @@ def create_all(
     alert_email: str,
     secrets: dict[str, str],
     upload_inputs: Any,
-    sci_soft_models_requirement: str,
     repo_root: Path,
 ) -> dict[str, str]:
     """Create every resource in `plan_steps` order and return their names.
 
     `upload_inputs(store, topic_arn)` uploads the check table, weights, config and frames;
-    the code archive is uploaded here, since the commit check belongs with it.
+    the code commit is recorded here, since the pushed-commit check belongs with it.
     """
     account_id = boto3.client("sts").get_caller_identity()["Account"]
     run_bucket = create_bucket()
     store = RunStore(run_bucket)
-    worker_arn = create_role_and_profile(aws.WORKER_PROFILE, worker_policy(run_bucket))
+    worker_arn = create_role_and_profile(
+        aws.WORKER_PROFILE, worker_policy(run_bucket, account_id)
+    )
     topic_arn = create_alert_topic(alert_email)
     create_role_and_profile(
         aws.ORCHESTRATOR_PROFILE,
@@ -334,9 +351,9 @@ def create_all(
     create_budget(account_id, cap_usd, alert_email)
     sizes = run_secrets.push_secrets(secrets)
     print("Parameter Store:", sizes)
-    commit = aws.upload_code(store, repo_root)
+    commit = aws.record_commit(store, repo_root)
     upload_inputs(store, topic_arn)
-    orchestrator_id = launch_orchestrator(run_bucket, sci_soft_models_requirement)
+    orchestrator_id = launch_orchestrator(run_bucket)
     create_idle_alarm(orchestrator_id, topic_arn)
     return {
         "run_bucket": run_bucket,

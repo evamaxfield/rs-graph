@@ -133,9 +133,14 @@ def launch(
     cap_usd: Annotated[float, typer.Option(help="The run's spend cap in dollars.")] = 10.0,
     email: Annotated[str, typer.Option(help="Where alerts and budget emails go.")] = "",
     confirm: Annotated[bool, typer.Option(help="Actually create the resources.")] = False,
-    sci_soft_models: Annotated[
-        str, typer.Option(help="What pip installs for sci-soft-models on AWS.")
-    ] = "sci-soft-models",
+    rs_graph_deploy_key: Annotated[
+        Path | None,
+        typer.Option(help="Private key file of a read-only deploy key on the rs-graph repo."),
+    ] = None,
+    sci_soft_models_deploy_key: Annotated[
+        Path | None,
+        typer.Option(help="Private key file of a read-only deploy key on sci-soft-models."),
+    ] = None,
 ) -> None:
     """Print the plan; with `--confirm`, create the AWS resources and start the orchestrator."""
     if not email:
@@ -147,17 +152,26 @@ def launch(
     if not confirm:
         print("\nNothing was created. Add --confirm to go ahead.")
         return
+    if rs_graph_deploy_key is None or sci_soft_models_deploy_key is None:
+        raise typer.BadParameter(
+            "--confirm needs --rs-graph-deploy-key and --sci-soft-models-deploy-key "
+            "(see the README: make two keypairs and add each public key as a read-only "
+            "deploy key on its repository)"
+        )
     secrets = run_secrets.secret_sources(
         REPO_ROOT / ".github-tokens.yml",
         REPO_ROOT / ".open-alex-tokens.yml",
         REPO_ROOT / ".env",
+        {
+            run_secrets.RS_GRAPH_DEPLOY_KEY_PARAMETER: rs_graph_deploy_key,
+            run_secrets.SCI_SOFT_MODELS_DEPLOY_KEY_PARAMETER: sci_soft_models_deploy_key,
+        },
     )
     created = aws_setup.create_all(
         cap_usd,
         email,
         secrets,
         lambda store, topic_arn: upload_inputs(store, names, cap_usd, topic_arn),
-        sci_soft_models,
         REPO_ROOT,
     )
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
