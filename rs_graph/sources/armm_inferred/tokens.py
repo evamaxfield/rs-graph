@@ -20,6 +20,7 @@ import requests
 from gh_tokens_loader import load_gh_tokens
 
 from ...bin import pipeline_utils
+from ...utils.github_token_names import github_token_name, remember_github_token_names
 from . import http_fetch
 
 ###############################################################################
@@ -60,6 +61,8 @@ class GitHubTokenPool:
 
     def __init__(self, tokens_file: str) -> None:
         self._candidates = sorted(load_gh_tokens(tokens_file))
+        # So messages can name a token (never show it)
+        remember_github_token_names(tokens_file)
         self._working: list[str] = []
         self._pool: TokenPool | None = None
         self._limiter: http_fetch.RateLimiter | None = None
@@ -75,6 +78,9 @@ class GitHubTokenPool:
             )
             if response.status_code != 401:
                 working.append(token)
+            else:
+                name = github_token_name(token)
+                print(f"GitHub token '{name}' was rejected (401)", flush=True)
         self._working = working
         self._pool = TokenPool(working) if working else None
         # Repositories a second that the working tokens allow, over their hourly quota

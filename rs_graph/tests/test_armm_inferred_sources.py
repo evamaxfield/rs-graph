@@ -316,6 +316,7 @@ def test_the_github_pool_stops_when_fewer_than_three_tokens_work(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(tokens, "load_gh_tokens", lambda path: ["t1", "t2", "t3", "t4"])
+    monkeypatch.setattr(tokens, "remember_github_token_names", lambda path: None)
 
     class Response:
         def __init__(self, token: str) -> None:
@@ -333,6 +334,7 @@ def test_the_github_pool_stops_when_fewer_than_three_tokens_work(
 
 def test_the_pool_does_not_check_tokens_until_asked(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tokens, "load_gh_tokens", lambda path: ["t1"])
+    monkeypatch.setattr(tokens, "remember_github_token_names", lambda path: None)
     monkeypatch.setattr(tokens.requests, "get", lambda *a, **k: pytest.fail("network call"))
     tokens.GitHubTokenPool("unused.yml")
 
