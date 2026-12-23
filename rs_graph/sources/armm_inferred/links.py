@@ -11,6 +11,8 @@ import re
 
 ###############################################################################
 
+MAX_OWNER_CHARS = 39
+MAX_REPO_CHARS = 100
 CONTEXT_CHARS = 300
 GITHUB_HOST = r"(?:[a-z0-9-]+\.github\.(?:io|com)|github\.com)"
 # A link ends at whitespace, quotes, brackets, or the LaTeX and PDF characters in this set
@@ -102,6 +104,9 @@ def clean_link(url: str) -> tuple[str | None, str | None, str]:
         return None, None, "not_github"
 
     if not OWNER_PATTERN.match(owner) or not REPO_PATTERN.match(repo) or repo in (".", ".."):
+        return None, None, "invalid_name"
+    # GitHub caps owner names at 39 characters and repository names at 100
+    if len(owner) > MAX_OWNER_CHARS or len(repo) > MAX_REPO_CHARS:
         return None, None, "invalid_name"
     return owner, repo, "ok"
 

@@ -209,6 +209,23 @@ def paper_link_rows(article_id: str, paper: documents.Paper) -> list[dict[str, A
     return rows
 
 
+def reclean_links(links_df: pl.DataFrame) -> pl.DataFrame:
+    """Recompute the cleaned owner, repo and status from each raw URL."""
+    cleaned = [links.clean_link(url) for url in links_df["raw_url"].to_list()]
+    owners = [c[0] for c in cleaned]
+    names = [c[1] for c in cleaned]
+    return links_df.with_columns(
+        pl.Series("repo_owner", owners, dtype=pl.String),
+        pl.Series("repo_name", names, dtype=pl.String),
+        pl.Series(
+            "repo_identifier",
+            [f"{o}/{n}" if o and n else None for o, n in zip(owners, names, strict=True)],
+            dtype=pl.String,
+        ),
+        pl.Series("clean_status", [c[2] for c in cleaned], dtype=pl.String),
+    )
+
+
 def extract_links(
     source: Source, frame: pl.DataFrame, reader: documents.Reader, workers: int | None = None
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
@@ -376,7 +393,14 @@ def add_dois(
                 "semantic_scholar_found": ids is not None,
             }
         )
-    return pairs.join(pl.DataFrame(rows), on="source_doi", how="left")
+    schema = {
+        "source_doi": pl.String,
+        "primary_doi": pl.String,
+        "alternate_doi": pl.String,
+        "semantic_scholar_ok": pl.Boolean,
+        "semantic_scholar_found": pl.Boolean,
+    }
+    return pairs.join(pl.DataFrame(rows, schema=schema), on="source_doi", how="left")
 
 
 @functools.cache
@@ -704,7 +728,8 @@ def enrich(
     from ...enrichment import article
 
     frame = pl.read_parquet(source.path("frame"))
-    links_df = pl.read_parquet(source.path("links"))
+    links_df = reclean_links(pl.read_parquet(source.path("links")))
+    links_df.write_parquet(source.path("links"))
     fetch_df = pl.read_parquet(source.path("fetch"))
 
     # A paper's own DOI fills a missing source DOI
