@@ -34,6 +34,10 @@ from rs_graph.utils.code_host_parsing import (
         ("foo.github.io/index.html", "foo", "foo.github.io"),
         # The deliberate typo rule: foo.github.com/bar is read as foo.github.io/bar
         ("foo.github.com/bar", "foo", "bar"),
+        # Pasted-URL slips in front of github.com are still github.com
+        ("http.github.com/foo/bar", "foo", "bar"),
+        ("https.github.com/foo/bar", "foo", "bar"),
+        ("https://www.www.github.com/foo/bar", "foo", "bar"),
     ],
 )
 def test_github_urls_reduce_to_owner_and_repo(url: str, owner: str, repo: str) -> None:
@@ -51,6 +55,8 @@ def test_github_urls_reduce_to_owner_and_repo(url: str, owner: str, repo: str) -
         ("github.com/topics/ml", "reserved_path"),
         ("gist.github.com/foo/abc123", "subdomain"),
         ("docs.github.com/en/actions", "subdomain"),
+        ("guides.github.com/activities/hello-world", "subdomain"),
+        ("git-lfs.github.com/foo", "subdomain"),
         (f"github.com/{'a' * 40}/bar", "invalid_name"),
         (f"github.com/foo/{'a' * 101}", "invalid_name"),
         ("github.com/foo/bar%20", "invalid_name"),

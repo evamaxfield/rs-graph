@@ -75,12 +75,11 @@ GITHUB_SERVICE_SUBDOMAINS = frozenset(
         "cloud",
         "guides",
         "git-lfs",
-        # Pasted-URL slips such as "http.github.com/foo/bar" are not user sites either
-        "http",
-        "https",
-        "www",
     }
 )
+
+# Leading `www.`, `http.` or `https.` labels that slipped in front of github.com
+GITHUB_URL_SLIP_PREFIX_PATTERN = re.compile(r"^(?:(?:www|https?)\.)+(?=github\.com$)")
 
 # A `<user>.github.io/index.html` style path points at the user's own site, not a repository
 GITHUB_PAGE_FILE_SUFFIXES = (".html", ".htm", ".pdf", ".php")
@@ -144,6 +143,9 @@ def _parse_github_urls(url: str) -> types.CodeHostResult | None:
     """
     host, _, path = url.partition("/")
     segments = [segment for segment in path.split("/") if segment]
+
+    # Pasted-URL slips such as "http.github.com/foo/bar" or "www.www.github.com" are github.com
+    host = GITHUB_URL_SLIP_PREFIX_PATTERN.sub("", host)
 
     if host == "github.com":
         # Path is owner/repo/..., so the repo is the second segment
