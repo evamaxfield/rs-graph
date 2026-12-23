@@ -11,6 +11,7 @@ reach AWS through IAM roles, not keys.
 from __future__ import annotations
 
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,6 @@ import boto3
 from botocore.exceptions import ClientError
 from dotenv import dotenv_values
 
-from . import run_secrets
 from .run_store import RunStore
 
 ###############################################################################
@@ -37,33 +37,15 @@ GPU_AMI_PARAMETER = (
     "/aws/service/deeplearning/ami/x86_64/oss-nvidia-driver-gpu-pytorch-2.7-ubuntu-22.04/"
     "latest/ami-id"
 )
-# The run bucket key that records which rs-graph commit every server clones
+CODE_KEY = "code/code.tar"
 COMMIT_KEY = "code/COMMIT"
-# The code is cloned over SSH with read-only deploy keys (one per repository)
-RS_GRAPH_REPO = "git@github.com:evamaxfield/rs-graph.git"
-SCI_SOFT_MODELS_REPO = "git@github.com:WeberLab-UW/sci-soft-models.git"
-# The ref `pyproject.toml` pins for sci-soft-models
-SCI_SOFT_MODELS_REF = "ai-detection"
-RS_GRAPH_DEPLOY_KEY = run_secrets.RS_GRAPH_DEPLOY_KEY_PARAMETER
-SCI_SOFT_MODELS_DEPLOY_KEY = run_secrets.SCI_SOFT_MODELS_DEPLOY_KEY_PARAMETER
-DEPLOY_KEY_PARAMETERS = run_secrets.DEPLOY_KEY_PARAMETERS
-# github.com's published ed25519 host key (https://docs.github.com/en/authentication/
-# keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints). Pinning it means a
-# server never trusts a host key it was not given. The unit tests check its fingerprint.
-GITHUB_HOST_KEY = (
-    "github.com ssh-ed25519 "
-    "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
-)
-GITHUB_HOST_KEY_FINGERPRINT = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
 # vCPUs each server type counts against the account's running-instance quotas (the standard
 # quota covers m7i and c7i; the G and VT quota covers g4dn)
 VCPUS = {"m7i.large": 2, "c7i.xlarge": 4, "c7i.4xlarge": 16, "g4dn.xlarge": 4}
 STANDARD_VCPU_QUOTA_CODE = "L-1216C47A"
 GPU_VCPU_QUOTA_CODE = "L-DB2E81BA"
-# The code that must be committed and pushed before a launch; servers clone that commit
+# What `git archive` packs: the whole package, which every server puts on its PYTHONPATH
 CODE_PATHS = ("rs_graph",)
-CLONE_DIR = "/work/rs-graph"
-SCI_SOFT_MODELS_DIR = "/work/sci-soft-models"
 ORCHESTRATOR_WATCHDOG_MINUTES = 14 * 24 * 60
 ORCHESTRATOR_DISK_GB = 200
 WORKER_DISK_GB = 100
@@ -73,12 +55,12 @@ WORKER_DISK_GB = 100
 FETCH_PACKAGES = (
     "polars pyarrow requests lxml pymupdf tqdm fsspec aiohttp boto3 backoff typer python-dotenv"
 )
-SCORE_PACKAGES = "polars pyarrow tqdm boto3 typer"
+SCORE_PACKAGES = "polars pyarrow tqdm boto3 typer {sci_soft_models}"
 ORCHESTRATOR_PACKAGES = (
     "polars pandas pyarrow requests lxml tqdm backoff boto3 typer python-dotenv pyyaml "
     "pyalex ghapi gh-tokens-loader dataclasses-json sqlmodel cachetools datasets coiled "
     "prefect "
-    "fsspec aiohttp"
+    "fsspec aiohttp {sci_soft_models}"
 )
 
 ###############################################################################
@@ -104,8 +86,8 @@ def resource_tags(
 def check_code_is_pushed(repo_root: Path) -> str:
     """Return HEAD's commit hash, refusing to go on if the code is not exactly that commit.
 
-    The servers clone HEAD from GitHub, so edits that are not committed would silently not
-    reach them, and a commit that is not pushed could not be cloned at all.
+    The servers run `git archive HEAD`, so edits that are not committed would silently not
+    reach them, and a commit that is not pushed could not be found again later.
     """
 
     def git(*arguments: str) -> str:
@@ -122,12 +104,17 @@ def check_code_is_pushed(repo_root: Path) -> str:
     return commit
 
 
-def record_commit(store: RunStore, repo_root: Path) -> str:
-    """Check the code is pushed, record its commit in the run bucket, and return the commit.
-
-    Every server reads the commit from the bucket and clones exactly that one.
-    """
+def upload_code(store: RunStore, repo_root: Path) -> str:
+    """Upload a `git archive` of the pushed HEAD to the run bucket; return the commit hash."""
     commit = check_code_is_pushed(repo_root)
+    with tempfile.TemporaryDirectory() as folder:
+        archive = Path(folder) / "code.tar"
+        subprocess.run(
+            ["git", "archive", "--format=tar", "-o", str(archive), commit, *CODE_PATHS],
+            cwd=repo_root,
+            check=True,
+        )
+        store.upload_file(archive, CODE_KEY)
     store.write_bytes(commit.encode(), COMMIT_KEY)
     return commit
 
@@ -135,92 +122,32 @@ def record_commit(store: RunStore, repo_root: Path) -> str:
 ###############################################################################
 # Start-up scripts
 
-# Runs on the server before any rs-graph code exists, so it is inline: it reads the deploy keys
-# it was asked for from Parameter Store into ~/.ssh (mode 600) and reads the commit to clone.
-# It prints nothing, so no key can reach the log.
-FETCH_DEPLOY_KEYS_PYTHON = """
-import os
-import boto3
 
-ssm = boto3.client("ssm", region_name="us-east-1")
-os.makedirs("/root/.ssh", mode=0o700, exist_ok=True)
-for name in "KEY_NAMES".split():
-    value = ssm.get_parameter(Name="PREFIX" + name, WithDecryption=True)["Parameter"]["Value"]
-    descriptor = os.open("/root/.ssh/" + name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w") as key_file:
-        key_file.write(value.rstrip("\\n") + "\\n")
-commit = boto3.client("s3").get_object(Bucket=os.environ["BUCKET"], Key="COMMIT_KEY")
-open("/work/commit", "w").write(commit["Body"].read().decode().strip())
-"""
-
-
-def _install_block(packages: str, deploy_keys: tuple[str, ...]) -> str:
-    """Return the shell lines that clone the code over SSH and make a Python environment.
-
-    `deploy_keys` names the parameters to fetch: the rs-graph key always, and the
-    sci-soft-models key too when the server needs that package. The keys are deleted as soon as
-    the clones are done, and github.com's host key is pinned, so SSH never asks whether to trust
-    a host.
-    """
-    needs_sci_soft_models = SCI_SOFT_MODELS_DEPLOY_KEY in deploy_keys
-    fetch_keys = (
-        FETCH_DEPLOY_KEYS_PYTHON.replace("KEY_NAMES", " ".join(deploy_keys))
-        .replace("PREFIX", run_secrets.PARAMETER_PREFIX)
-        .replace("COMMIT_KEY", COMMIT_KEY)
-    )
-    packages_line = f"uv pip install {packages}"
-    if needs_sci_soft_models:
-        packages_line += f" {SCI_SOFT_MODELS_DIR}"
-    clone_sci_soft_models = (
-        f"clone {SCI_SOFT_MODELS_DEPLOY_KEY} {SCI_SOFT_MODELS_REPO} {SCI_SOFT_MODELS_DIR} "
-        f"{SCI_SOFT_MODELS_REF}\n"
-        if needs_sci_soft_models
-        else ""
-    )
+def _install_block(packages: str) -> str:
+    """Return the shell lines that make a Python environment with the packages."""
     return f"""curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH=/root/.local/bin:$PATH
 uv venv -p 3.12 /work/venv
 . /work/venv/bin/activate
-uv pip install boto3
-fail() {{ echo "$1"; shutdown -h now; exit 1; }}
-python - <<'FETCH_KEYS' || fail "could not read the deploy keys"
-{fetch_keys}FETCH_KEYS
-echo '{GITHUB_HOST_KEY}' > /root/.ssh/known_hosts
-# clone KEY_FILE URL FOLDER REF: clone with that deploy key, trusting only the pinned host
-clone() {{
-  export GIT_SSH_COMMAND="ssh -i /root/.ssh/$1 -o IdentitiesOnly=yes \
--o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts"
-  git clone --quiet "$2" "$3" || fail "clone of $2 failed"
-  git -C "$3" checkout --quiet "$4" || fail "checkout of $4 failed"
-}}
-clone {RS_GRAPH_DEPLOY_KEY} {RS_GRAPH_REPO} {CLONE_DIR} "$(cat /work/commit)"
-{clone_sci_soft_models}shred -u /root/.ssh/deploy-key-*
-git -C {CLONE_DIR} log -1 --format='rs-graph at %H'
-{packages_line}
-export PYTHONPATH={CLONE_DIR}
+uv pip install {packages}
+python -c "import boto3; boto3.client('s3').download_file('$BUCKET', '{CODE_KEY}', 'code.tar')"
+mkdir -p /work/code && tar -xf /work/code.tar -C /work/code
+export PYTHONPATH=/work/code
 """
 
 
-def worker_script(
-    bucket: str,
-    packages: str,
-    command: str,
-    watchdog_minutes: int,
-    needs_sci_soft_models: bool = False,
-) -> str:
+def worker_script(bucket: str, packages: str, command: str, watchdog_minutes: int) -> str:
     """Return the start-up script for a fetch or scoring server.
 
-    The server clones the code, installs its packages, runs `command` (a `python -m ...`
-    line), and shuts down, which terminates it. The shutdown timer ends it even if the
-    command hangs.
+    The server installs its packages, runs `command` (a `python -m ...` line), and shuts down,
+    which terminates it. The shutdown timer ends it even if the command hangs.
     """
-    deploy_keys = DEPLOY_KEY_PARAMETERS if needs_sci_soft_models else (RS_GRAPH_DEPLOY_KEY,)
     return f"""#!/bin/bash
 shutdown -h +{watchdog_minutes}
 export HOME=/root BUCKET={bucket}
 mkdir -p /work && cd /work
 exec > /var/log/job.log 2>&1
-{_install_block(packages, deploy_keys)}
+{_install_block(packages)}
 {command}
 echo "job finished with exit code $?"
 sleep 5
@@ -229,7 +156,7 @@ shutdown -h now
 
 
 def orchestrator_script(bucket: str, packages: str) -> str:
-    """Return the start-up script for the orchestrator: clone, install, then run as a service.
+    """Return the start-up script for the orchestrator: install, then run it as a service.
 
     systemd restarts the service after a crash, and the orchestrator resumes from the files
     already in the run bucket, so a restart loses only the shard in progress.
@@ -239,7 +166,7 @@ Description=rs-graph full-run orchestrator
 After=network-online.target
 
 [Service]
-Environment=PYTHONPATH={CLONE_DIR} RSG_DATA_ROOT=/work/data RSG_OUTPUTS_NAME=armm-inferred-full
+Environment=PYTHONPATH=/work/code RSG_DATA_ROOT=/work/data RSG_OUTPUTS_NAME=armm-inferred-full
 WorkingDirectory=/work
 ExecStart=/work/venv/bin/python -m rs_graph.sources.armm_inferred.orchestrator \\
   run --bucket {bucket}
@@ -256,7 +183,7 @@ shutdown -h +{ORCHESTRATOR_WATCHDOG_MINUTES}
 export HOME=/root BUCKET={bucket}
 mkdir -p /work/data && cd /work
 exec > /var/log/bootstrap.log 2>&1
-{_install_block(packages, DEPLOY_KEY_PARAMETERS)}
+{_install_block(packages)}
 cat > /etc/systemd/system/rsg-orchestrator.service <<'UNIT'
 {unit}UNIT
 systemctl daemon-reload

@@ -49,9 +49,8 @@ How it stays safe and cheap, and where to read about it:
 - **Keys.** The GitHub tokens, OpenAlex tokens and Semantic Scholar key sit in AWS Parameter Store
   as encrypted values, readable only by the orchestrator's role (`run_secrets.py`,
   `aws_setup.orchestrator_policy`). Logs are redacted. The parameters are deleted at teardown.
-- **Roles.** Fetch and GPU servers have a role that reads the three paper buckets, uses the
-  run bucket and reads the two deploy keys, nothing else (`aws_setup.worker_policy`). They hold
-  no API keys.
+- **Roles.** Fetch and GPU servers have a role that reads the three paper buckets and uses the
+  run bucket, nothing else (`aws_setup.worker_policy`). They hold no keys.
 - **Resumable.** A shard's work is skipped when its `DONE` marker is in the run bucket
   (`run_layout.py`). The orchestrator restarts itself (systemd) and resumes. The API cache is
   one shared folder, backed up to the bucket every night (`cache_backup.py`).
@@ -61,29 +60,8 @@ How it stays safe and cheap, and where to read about it:
 - **Stop conditions.** Each pauses only the source it affects and sends an email: spend over the
   cap, a server past its timer, fewer than three working GitHub tokens, fetch failures well
   above the sample's.
-- **Code.** Each server clones rs-graph over SSH at one pushed commit, and sci-soft-models at
-  the ref `pyproject.toml` pins (`ai-detection`), using read-only deploy keys from Parameter
-  Store. The key files are written with mode 600, github.com's host key is pinned in
-  `known_hosts` (never `StrictHostKeyChecking=no`), and the keys are deleted after the clones
-  (`aws._install_block`). The launcher refuses uncommitted or unpushed code
-  (`aws.check_code_is_pushed`) and records the commit, which goes into `manifest.json`.
-
-### One-time setup: two deploy keys
-
-The launcher never creates deploy keys on GitHub. Before the first launch, make two keypairs
-and add each public key as a **read-only** deploy key on its repository (repository Settings,
-Deploy keys, leave "Allow write access" unticked):
-
-```bash
-ssh-keygen -t ed25519 -N "" -C rsg-fullrun-rs-graph -f ~/.ssh/rsg-deploy-rs-graph
-ssh-keygen -t ed25519 -N "" -C rsg-fullrun-sci-soft-models -f ~/.ssh/rsg-deploy-sci-soft-models
-# add rsg-deploy-rs-graph.pub to evamaxfield/rs-graph, and
-# rsg-deploy-sci-soft-models.pub to WeberLab-UW/sci-soft-models
-```
-
-Then pass the private-key files to `launch --confirm` with `--rs-graph-deploy-key` and
-`--sci-soft-models-deploy-key`. They go to Parameter Store (names and sizes only are printed)
-and are deleted at teardown; delete the deploy keys on GitHub when the run is over.
+- **Code.** The servers run `git archive` of one pushed commit, and the launcher refuses
+  uncommitted or unpushed code (`aws.check_code_is_pushed`). The commit is in `manifest.json`.
 
 ### Running it
 
@@ -95,8 +73,7 @@ python -m $M frames --source chemrxiv socarxiv        # list articles and save t
 python -m $M export-check                              # the slim RS-Graph check table
 python -m $M launch --source chemrxiv socarxiv --email you@example.org --cap-usd 10
                                                        # prints the plan, creates nothing
-python -m $M launch ... --confirm \\
-  --rs-graph-deploy-key KEYFILE --sci-soft-models-deploy-key KEYFILE   # creates, starts
+python -m $M launch ... --confirm                      # creates the resources, starts it
 python -m $M status                                    # reads status.json from the bucket
 python -m $M pull --source chemrxiv socarxiv           # download finished sources
 python -m $M teardown                                  # remove everything but the run bucket

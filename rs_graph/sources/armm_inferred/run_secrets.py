@@ -27,48 +27,25 @@ SECRETS_DIR = Path("/dev/shm/rsg-secrets")
 GITHUB_TOKENS_PARAMETER = "github-tokens"
 OPEN_ALEX_TOKENS_PARAMETER = "open-alex-tokens"
 SEMANTIC_SCHOLAR_PARAMETER = "semantic-scholar-key"
-# Read-only SSH deploy keys, one per repository the servers clone. The orchestrator and the
-# servers fetch these themselves while booting (`aws.FETCH_DEPLOY_KEYS_PYTHON`), so
-# `load_secrets` does not read them.
-RS_GRAPH_DEPLOY_KEY_PARAMETER = "deploy-key-rs-graph"
-SCI_SOFT_MODELS_DEPLOY_KEY_PARAMETER = "deploy-key-sci-soft-models"
-DEPLOY_KEY_PARAMETERS = (RS_GRAPH_DEPLOY_KEY_PARAMETER, SCI_SOFT_MODELS_DEPLOY_KEY_PARAMETER)
 # The names GitHub gives its tokens, which can appear in an error message
 KEY_LIKE_PATTERN = re.compile(
     r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
-)
-# A whole SSH private key block
-PRIVATE_KEY_PATTERN = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL
 )
 REDACTED = "[redacted]"
 
 
 def secret_sources(
-    github_tokens_file: Path,
-    open_alex_tokens_file: Path,
-    env_file: Path,
-    deploy_key_files: dict[str, Path] | None = None,
+    github_tokens_file: Path, open_alex_tokens_file: Path, env_file: Path
 ) -> dict[str, str]:
-    """Read each key's text from its local file; return {parameter name: value}.
-
-    `deploy_key_files` maps a deploy-key parameter name to the private-key file a person made
-    for it. Their text is checked to be a private key, but never shown.
-    """
+    """Read each key's text from its local file; return {parameter name: value}."""
     semantic_scholar_key = dotenv_values(env_file).get("SEMANTIC_SCHOLAR_API_KEY")
     if not semantic_scholar_key:
         raise ValueError(f"SEMANTIC_SCHOLAR_API_KEY is not set in {env_file}")
-    secrets = {
+    return {
         GITHUB_TOKENS_PARAMETER: github_tokens_file.read_text(),
         OPEN_ALEX_TOKENS_PARAMETER: open_alex_tokens_file.read_text(),
         SEMANTIC_SCHOLAR_PARAMETER: semantic_scholar_key,
     }
-    for name, path in (deploy_key_files or {}).items():
-        text = path.read_text()
-        if "PRIVATE KEY-----" not in text:
-            raise ValueError(f"{path} is not an SSH private key file (the {name} key)")
-        secrets[name] = text
-    return secrets
 
 
 def push_secrets(secrets: dict[str, str], ssm_client: Any | None = None) -> dict[str, int]:
@@ -98,7 +75,6 @@ def delete_secrets(ssm_client: Any | None = None) -> list[str]:
             GITHUB_TOKENS_PARAMETER,
             OPEN_ALEX_TOKENS_PARAMETER,
             SEMANTIC_SCHOLAR_PARAMETER,
-            *DEPLOY_KEY_PARAMETERS,
         )
     ]
     ssm.delete_parameters(Names=names)
@@ -140,7 +116,7 @@ def redact(text: str, known_secrets: list[str] | None = None) -> str:
     for secret in known_secrets or []:
         if secret and len(secret) >= 8:
             text = text.replace(secret, REDACTED)
-    return PRIVATE_KEY_PATTERN.sub(REDACTED, KEY_LIKE_PATTERN.sub(REDACTED, text))
+    return KEY_LIKE_PATTERN.sub(REDACTED, text)
 
 
 class RedactingStream:

@@ -1,8 +1,6 @@
 """Tests for the pure helpers of the full run: shard layout, cost ledger, AWS policies and
 start-up scripts, secrets handling, and the orchestrator's small calculations. No network."""
 
-import base64
-import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -94,9 +92,8 @@ def statements(policy: dict, sid: str) -> dict:
 
 
 def test_worker_role_reads_papers_and_uses_only_the_run_bucket() -> None:
-    policy = aws_setup.worker_policy("run-bucket", "123456789012")
-    s3_statements = [s for s in policy["Statement"] if s["Action"][0].startswith("s3:")]
-    resources = [r for s in s3_statements for r in s["Resource"]]
+    policy = aws_setup.worker_policy("run-bucket")
+    resources = [r for s in policy["Statement"] for r in s["Resource"]]
     assert set(resources) == {
         f"arn:aws:s3:::{b}{suffix}"
         for b in (*aws_setup.PAPER_BUCKETS, "run-bucket")
@@ -165,45 +162,6 @@ def test_orchestrator_script_runs_as_a_restarting_service() -> None:
     assert f"shutdown -h +{aws.ORCHESTRATOR_WATCHDOG_MINUTES}" in script
 
 
-def test_github_host_key_matches_githubs_published_fingerprint() -> None:
-    _, key_type, key_text = aws.GITHUB_HOST_KEY.split()
-    assert key_type == "ssh-ed25519"
-    digest = hashlib.sha256(base64.b64decode(key_text)).digest()
-    fingerprint = "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
-    assert fingerprint == aws.GITHUB_HOST_KEY_FINGERPRINT
-
-
-def test_servers_clone_over_ssh_with_pinned_host_key_and_delete_the_keys() -> None:
-    fetch = aws.worker_script("b", "polars", "python -m job", 60)
-    score = aws.worker_script("b", "polars", "python -m job", 60, needs_sci_soft_models=True)
-    orchestrator = aws.orchestrator_script("b", "polars")
-    for script in (fetch, score, orchestrator):
-        assert "StrictHostKeyChecking=yes" in script
-        assert "StrictHostKeyChecking=no" not in script
-        assert aws.GITHUB_HOST_KEY in script
-        assert "os.O_CREAT | os.O_TRUNC, 0o600" in script
-        assert "shred -u /root/.ssh/deploy-key-*" in script
-        assert aws.RS_GRAPH_REPO in script
-        # The code is installed only after the keys are gone
-        assert script.index("shred -u") < script.index("export PYTHONPATH")
-    # Fetch servers get only the rs-graph key; the others also get sci-soft-models
-    assert aws.SCI_SOFT_MODELS_REPO not in fetch
-    assert "deploy-key-sci-soft-models" not in fetch
-    for script in (score, orchestrator):
-        assert f"{aws.SCI_SOFT_MODELS_REPO} {aws.SCI_SOFT_MODELS_DIR} ai-detection" in script
-        assert "deploy-key-sci-soft-models" in script
-
-
-def test_workers_may_read_only_the_two_deploy_keys_in_parameter_store() -> None:
-    policy = aws_setup.worker_policy("run-bucket", "123456789012")
-    allowed = statements(policy, "ReadDeployKeys")["Resource"]
-    assert allowed == [
-        "arn:aws:ssm:us-east-1:123456789012:parameter/rsg/full-processing/deploy-key-rs-graph",
-        "arn:aws:ssm:us-east-1:123456789012:parameter/rsg/full-processing/"
-        "deploy-key-sci-soft-models",
-    ]
-
-
 def git(repo: Path, *arguments: str) -> None:
     subprocess.run(["git", *arguments], cwd=repo, check=True, capture_output=True)
 
@@ -256,21 +214,6 @@ def test_push_secrets_reports_names_and_sizes_only() -> None:
 def test_push_secrets_refuses_a_value_too_big_for_a_parameter() -> None:
     with pytest.raises(ValueError, match="4096"):
         run_secrets.push_secrets({"github-tokens": "x" * 5000}, MagicMock())
-
-
-def test_deploy_keys_must_look_like_private_keys_and_never_reach_a_log(tmp_path: Path) -> None:
-    (tmp_path / "gh.yml").write_text("gh")
-    (tmp_path / "oa.yml").write_text("oa")
-    (tmp_path / ".env").write_text("SEMANTIC_SCHOLAR_API_KEY=abc\n")
-    key = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\ndef\n-----END OPENSSH PRIVATE KEY-----\n"
-    (tmp_path / "good").write_text(key)
-    (tmp_path / "bad").write_text("not a key")
-    files = (tmp_path / "gh.yml", tmp_path / "oa.yml", tmp_path / ".env")
-    secrets = run_secrets.secret_sources(*files, {"deploy-key-rs-graph": tmp_path / "good"})
-    assert secrets["deploy-key-rs-graph"] == key
-    with pytest.raises(ValueError, match="not an SSH private key"):
-        run_secrets.secret_sources(*files, {"deploy-key-rs-graph": tmp_path / "bad"})
-    assert "abc" not in run_secrets.redact(f"oops {key} done")
 
 
 def test_secret_sources_reads_the_three_files(tmp_path: Path) -> None:

@@ -106,6 +106,8 @@ class RunConfig(DataClassJsonMixin):
     standard_vcpus: int = 62
     gpu_vcpus: int = 16
     rs_graph_check_date: str | None = None
+    # What pip installs for sci-soft-models (the PyPI release unless the run says otherwise)
+    sci_soft_models_requirement: str = "sci-soft-models"
 
 
 class StopConditionError(RuntimeError):
@@ -217,7 +219,6 @@ class Orchestrator:
         packages: str,
         expected_hours: float,
         gpu: bool,
-        needs_sci_soft_models: bool = False,
     ) -> Server | None:
         """Launch one server if the cost cap and vCPU quota allow it; None if they do not."""
         vcpus = aws.VCPUS[instance_type]
@@ -230,11 +231,7 @@ class Orchestrator:
                 self.ledger.check_launch(instance_type, expected_hours, time.time())
                 instance_id = aws.launch(
                     aws.worker_script(
-                        self.store.bucket,
-                        packages,
-                        command,
-                        math.ceil(hours * 60),
-                        needs_sci_soft_models,
+                        self.store.bucket, packages, command, math.ceil(hours * 60)
                     ),
                     f"rsg-{purpose}-{source}",
                     instance_type,
@@ -522,10 +519,11 @@ class Orchestrator:
                 "g4dn.xlarge",
                 group,
                 command,
-                aws.SCORE_PACKAGES,
+                aws.SCORE_PACKAGES.format(
+                    sci_soft_models=self.config.sci_soft_models_requirement
+                ),
                 max(hours, 0.5),
                 gpu=True,
-                needs_sci_soft_models=True,
             )
             if server is not None:
                 servers.append(server)
