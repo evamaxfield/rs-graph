@@ -180,6 +180,14 @@ def _increment_call_count_and_check() -> None:
 #######################################################################################
 
 
+def semantic_scholar_paper_id(doi: str) -> str:
+    """Return the Semantic Scholar paper ID of a DOI (`ARXIV:` for arXiv DOIs, else `DOI:`)."""
+    normalized = normalize_doi(doi)
+    if "arxiv" in normalized:
+        return f"ARXIV:{normalized.split('arxiv.')[-1]}"
+    return f"DOI:{normalized}"
+
+
 @cached(  # type: ignore[misc]
     cache=LRUCache(maxsize=2**12),
     key=lambda doi, semantic_scholar_api_key: hashkey(normalize_doi(doi)),
@@ -194,11 +202,7 @@ def get_updated_doi_from_semantic_scholar(
         doi = normalize_doi(doi)
 
         # Handle searchable ID
-        if "arxiv" in doi.lower():
-            search_id = doi.lower().split("arxiv.")[-1]
-            search_string = f"ARXIV:{search_id}"
-        else:
-            search_string = f"DOI:{doi}"
+        search_string = semantic_scholar_paper_id(doi)
 
         # Build API request
         url = f"https://api.semanticscholar.org/graph/v1/paper/{search_string}"
@@ -228,6 +232,49 @@ def get_updated_doi_from_semantic_scholar(
             f"Error fetching updated DOI from Semantic Scholar for DOI '{doi}': {e}. "
             f"Be sure to check that your Semantic Scholar API key is valid."
         ) from e
+
+
+SEMANTIC_SCHOLAR_BATCH_SIZE = 500
+
+
+def get_semantic_scholar_papers_batch(
+    ids: list[str],
+    api_key: str | None = None,
+    raise_on_error: bool = False,
+) -> list[dict[str, Any] | None]:
+    """Look up Semantic Scholar papers (`DOI:...`, `ARXIV:...`) in batches of 500.
+
+    Returns one entry per ID, in order: the paper's `externalIds` object, or None when the paper
+    is not found. A failed batch gives None for each of its IDs unless `raise_on_error` is set.
+    """
+    results: list[dict[str, Any] | None] = []
+    for chunk_start in range(0, len(ids), SEMANTIC_SCHOLAR_BATCH_SIZE):
+        chunk = ids[chunk_start : chunk_start + SEMANTIC_SCHOLAR_BATCH_SIZE]
+        headers: dict[str, str] = {}
+        if api_key:
+            headers["x-api-key"] = api_key
+        try:
+            response = requests.post(
+                "https://api.semanticscholar.org/graph/v1/paper/batch",
+                headers=headers,
+                params={"fields": "externalIds"},
+                json={"ids": chunk},
+                timeout=30,
+            )
+            # Rate limit: one sleep per batch request
+            time.sleep(3.05 if not api_key else 1.05)
+            response.raise_for_status()
+            papers = response.json()
+            results.extend(
+                paper["externalIds"] if paper and paper.get("externalIds") else None
+                for paper in papers
+            )
+        except Exception as e:
+            if raise_on_error:
+                raise
+            print(f"Semantic Scholar batch request failed: {e}")
+            results.extend(None for _ in chunk)
+    return results
 
 
 @cached(  # type: ignore[misc]
@@ -365,6 +412,58 @@ def get_open_alex_author_from_id(
     )[author_id]
 
 
+def resolve_doi_and_get_open_alex_work(
+    paper_doi: str,
+    open_alex_token: str,
+    semantic_scholar_api_key: str,
+    existing_pyalex_work: dict | None = None,
+    skip_semantic_scholar: bool = False,
+    fallback_dois: list[str] | None = None,
+) -> tuple[str, list[str], dict]:
+    """
+    Resolve a DOI through Semantic Scholar and get its OpenAlex work.
+
+    Returns the resolved DOI, the alternate DOIs and the OpenAlex work. The alternate DOIs are
+    every other DOI the paper was seen under (the given one, the one Semantic Scholar resolved
+    to and the fallbacks), normalized, so the resolved DOI is never its own alternate. When
+    OpenAlex has no work for the resolved DOI, each of `fallback_dois` is tried in turn and the
+    first that has a work becomes the resolved DOI.
+    """
+    # Semantic Scholar resolution can be skipped (it then happens later, for matches only)
+    if skip_semantic_scholar:
+        updated_doi = paper_doi
+    else:
+        updated_doi = get_updated_doi_from_semantic_scholar(
+            doi=paper_doi,
+            semantic_scholar_api_key=semantic_scholar_api_key,
+        )
+
+    # Use the work the caller already has when it is for the DOI we resolved
+    if existing_pyalex_work is not None and updated_doi == paper_doi:
+        return updated_doi, [], existing_pyalex_work
+
+    # Get the OpenAlex work for the resolved DOI, falling back to the other DOIs
+    candidate_dois = [updated_doi, *(fallback_dois or [])]
+    known_dois = dict.fromkeys(normalize_doi(doi) for doi in [paper_doi, *candidate_dois])
+    first_error: Exception | None = None
+    for candidate_doi in candidate_dois:
+        try:
+            open_alex_work = get_open_alex_work_from_doi(
+                open_alex_token=open_alex_token,
+                doi=candidate_doi,
+            )
+        except Exception as e:
+            # OpenAlex raises when it has no work for the DOI
+            first_error = first_error or e
+            continue
+
+        alternate_dois = [doi for doi in known_dois if doi != normalize_doi(candidate_doi)]
+        return candidate_doi, alternate_dois, open_alex_work
+
+    assert first_error is not None
+    raise first_error
+
+
 def process_article(  # noqa: C901
     paper_doi: str,
     source: str,
@@ -372,49 +471,19 @@ def process_article(  # noqa: C901
     semantic_scholar_api_key: str,
     fetch_author_details: bool = True,
     fetch_grant_details: bool = True,
-    existing_pyalex_work: pyalex.Work | None = None,
+    existing_pyalex_work: dict | None = None,
     existing_open_alex_results: types.OpenAlexResultModels | None = None,
     skip_semantic_scholar: bool = False,
 ) -> types.OpenAlexResultModels | types.ErrorResult:
     try:
         if existing_open_alex_results is None:
-            if skip_semantic_scholar:
-                # Use DOI as-is from the caller (e.g. OpenAlex)
-                # Semantic Scholar DOI resolution will happen later
-                # for matched articles only
-                updated_doi = paper_doi
-                alternate_dois: list[str] = []
-            else:
-                # Check for updated DOI
-                updated_doi = get_updated_doi_from_semantic_scholar(
-                    doi=paper_doi,
-                    semantic_scholar_api_key=semantic_scholar_api_key,
-                )
-
-                # Handle "Alternate DOI" case
-                alternate_dois = []
-                if updated_doi != paper_doi:
-                    # Store the original DOI as an alternate DOI
-                    # as we have resolved a more recent version
-                    alternate_dois.append(
-                        paper_doi,
-                    )
-
-            if not skip_semantic_scholar and updated_doi != paper_doi:
-                # Get the OpenAlex work for the resolved DOI
-                open_alex_work = get_open_alex_work_from_doi(
-                    open_alex_token=open_alex_token,
-                    doi=updated_doi,
-                )
-
-            else:
-                if existing_pyalex_work is not None:
-                    open_alex_work = existing_pyalex_work
-                else:
-                    open_alex_work = get_open_alex_work_from_doi(
-                        open_alex_token=open_alex_token,
-                        doi=paper_doi,
-                    )
+            updated_doi, alternate_dois, open_alex_work = resolve_doi_and_get_open_alex_work(
+                paper_doi=paper_doi,
+                open_alex_token=open_alex_token,
+                semantic_scholar_api_key=semantic_scholar_api_key,
+                existing_pyalex_work=existing_pyalex_work,
+                skip_semantic_scholar=skip_semantic_scholar,
+            )
 
             # Cast to dict for type checker (pyalex.Work is an untyped dict subclass)
             work: dict[str, Any] = open_alex_work  # type: ignore[assignment]

@@ -22,6 +22,7 @@ from ghapi.all import GhApi, paged
 
 from .. import types
 from ..db import models as db_models
+from ..utils.github_token_names import github_token_name
 
 ###############################################################################
 
@@ -484,7 +485,7 @@ def process_github_repo(  # noqa: C901
         if "Bad credentials" in str(e):
             print(
                 f"!!! GitHub API Error: Bad credentials. "
-                f"Please check your API key. '{github_api_key}'!!!"
+                f"Please check the GitHub token named '{github_token_name(github_api_key)}'!!!"
             )
         return types.ErrorResult(
             source=source,
@@ -576,7 +577,7 @@ def get_github_repos_for_developer(
         if "Bad credentials" in str(e):
             print(
                 f"!!! GitHub API Error: Bad credentials. "
-                f"Please check your API key. '{github_api_key}'!!!"
+                f"Please check the GitHub token named '{github_token_name(github_api_key)}'!!!"
             )
         return types.ErrorResult(
             source="snowball-sampling-discovery",

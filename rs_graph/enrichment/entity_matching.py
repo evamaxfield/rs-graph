@@ -8,6 +8,7 @@ import traceback
 from functools import lru_cache
 
 from sci_soft_models import binary_article_repo_em, dev_author_em
+from sci_soft_models.binary_article_repo_em import main as armm_main
 
 from .. import types
 from ..db import models as db_models
@@ -116,44 +117,50 @@ def match_devs_and_researchers(
         )
 
 
+def to_inference_ready_pair(
+    open_alex_models: types.OpenAlexResultModels,
+    github_models: types.GitHubResultModels,
+) -> binary_article_repo_em.InferenceReadyArticleRepositoryPair:
+    """Build the input the article-repository matching model reads for one pair."""
+    document = open_alex_models.document_model
+    repository = github_models.repository_model
+    readme = github_models.repository_readme_model
+
+    article_details = binary_article_repo_em.ArticleDetails(
+        title=document.title,
+        doi=document.doi,
+        publication_date=document.publication_date,
+        abstract_content=open_alex_models.document_abstract_model.content,
+    )
+    repository_details = binary_article_repo_em.RepositoryDetails(
+        owner=repository.owner,
+        name=repository.name,
+        description=repository.description,
+        primary_language=repository.primary_language,
+        is_fork=repository.is_fork,
+        creation_datetime=repository.creation_datetime,
+        last_pushed_datetime=repository.last_pushed_datetime,
+        stargazers_count=repository.stargazers_count,
+        forks_count=repository.forks_count,
+        open_issues_count=repository.open_issues_count,
+        commits_count=repository.commits_count,
+        size_kb=repository.size_kb,
+        topics=repository.topics.split(";") if repository.topics else [],
+        readme_content=readme.content if readme else None,
+    )
+    return binary_article_repo_em.InferenceReadyArticleRepositoryPair(
+        article_details=article_details,
+        repository_details=repository_details,
+    )
+
+
 def _prep_for_article_repository_matching(
     unchecked_possible_pair: types.UncheckedPossibleAuthorArticleAndDeveloperRepositoryPair,
 ) -> types.AuthorArticleAndDeveloperRepositoryPairPreppedForMatching | types.ErrorResult:
     try:
-        # Create article details
-        article_details = binary_article_repo_em.ArticleDetails(
-            title=unchecked_possible_pair.author_article.open_alex_results_models.document_model.title,
-            doi=unchecked_possible_pair.author_article.open_alex_results_models.document_model.doi,
-            publication_date=unchecked_possible_pair.author_article.open_alex_results_models.document_model.publication_date,
-            abstract_content=unchecked_possible_pair.author_article.open_alex_results_models.document_abstract_model.content,
-        )
-
-        # Create repository details
-        repository_details = binary_article_repo_em.RepositoryDetails(
-            owner=unchecked_possible_pair.developer_repository.github_result_models.repository_model.owner,
-            name=unchecked_possible_pair.developer_repository.github_result_models.repository_model.name,
-            description=unchecked_possible_pair.developer_repository.github_result_models.repository_model.description,
-            primary_language=unchecked_possible_pair.developer_repository.github_result_models.repository_model.primary_language,
-            is_fork=unchecked_possible_pair.developer_repository.github_result_models.repository_model.is_fork,
-            creation_datetime=unchecked_possible_pair.developer_repository.github_result_models.repository_model.creation_datetime,
-            last_pushed_datetime=unchecked_possible_pair.developer_repository.github_result_models.repository_model.last_pushed_datetime,
-            stargazers_count=unchecked_possible_pair.developer_repository.github_result_models.repository_model.stargazers_count,
-            forks_count=unchecked_possible_pair.developer_repository.github_result_models.repository_model.forks_count,
-            open_issues_count=unchecked_possible_pair.developer_repository.github_result_models.repository_model.open_issues_count,
-            commits_count=unchecked_possible_pair.developer_repository.github_result_models.repository_model.commits_count,
-            size_kb=unchecked_possible_pair.developer_repository.github_result_models.repository_model.size_kb,
-            topics=(
-                unchecked_possible_pair.developer_repository.github_result_models.repository_model.topics.split(
-                    ";"
-                )
-                if unchecked_possible_pair.developer_repository.github_result_models.repository_model.topics  # noqa: E501
-                else []
-            ),
-            readme_content=(
-                unchecked_possible_pair.developer_repository.github_result_models.repository_readme_model.content
-                if unchecked_possible_pair.developer_repository.github_result_models.repository_readme_model  # noqa: E501
-                else None
-            ),
+        inference_ready_pair = to_inference_ready_pair(
+            unchecked_possible_pair.author_article.open_alex_results_models,
+            unchecked_possible_pair.developer_repository.github_result_models,
         )
 
         return types.AuthorArticleAndDeveloperRepositoryPairPreppedForMatching(
@@ -162,10 +169,7 @@ def _prep_for_article_repository_matching(
             repository_identifier=unchecked_possible_pair.repository_identifier,
             author_article=unchecked_possible_pair.author_article,
             developer_repository=unchecked_possible_pair.developer_repository,
-            inference_ready_pair=binary_article_repo_em.InferenceReadyArticleRepositoryPair(
-                article_details=article_details,
-                repository_details=repository_details,
-            ),
+            inference_ready_pair=inference_ready_pair,
         )
 
     except Exception as e:
@@ -177,6 +181,50 @@ def _prep_for_article_repository_matching(
                 f"{unchecked_possible_pair.article_doi}-"
                 f"{unchecked_possible_pair.repository_identifier}"
             ),
+            error=str(e),
+            traceback=traceback.format_exc(),
+        )
+
+
+def predict_article_repository_pairs(
+    inference_ready_pairs: list[binary_article_repo_em.InferenceReadyArticleRepositoryPair],
+) -> list[types.ArticleRepositoryPrediction] | types.ErrorResult:
+    """
+    Score every pair with the article-repository matching model, matches and non-matches.
+
+    Returns one prediction per pair, in the same order. The model package's own
+    `match_articles_and_repositories` keeps only the matches, so this prepares the same input
+    text (as that function does, with the "optimized" model) and calls the loaded model on all
+    of it at once. Snowball sampling keeps using the package function.
+    """
+    try:
+        model_details = binary_article_repo_em.get_model_details("optimized")
+        # `_prepare_input` is private in sci-soft-models; it is the one place the text is built
+        texts = [
+            armm_main._prepare_input(
+                article_details=pair.article_details,
+                repository_details=pair.repository_details,
+                model_choice="optimized",
+            )
+            for pair in inference_ready_pairs
+        ]
+        outputs = _get_article_repo_model()(texts)
+
+        return [
+            types.ArticleRepositoryPrediction(
+                label=output["label"],
+                confidence=float(output["score"]),
+                model_name=model_details.name,
+                model_version=model_details.version,
+            )
+            for output in outputs
+        ]
+
+    except Exception as e:
+        return types.ErrorResult(
+            source="article-repository-matching",
+            step="article-repository-matching",
+            identifier="",
             error=str(e),
             traceback=traceback.format_exc(),
         )

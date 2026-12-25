@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, overload
 
 import coiled
+import polars as pl
 import yaml
 from prefect import Task, task
 
@@ -18,6 +19,17 @@ DEFAULT_ELSEVIER_API_KEYS_FILE = ".elsevier-api-keys.yml"
 DEFAULT_ERRORS_CACHE_FILE = DEFAULT_RESULTS_DIR / "errors-cache.parquet"
 
 ###############################################################################
+
+
+def _append_rows_to_parquet(rows: list[dict], path: Path) -> None:
+    """Add rows to a parquet file, creating it (and its folder) on the first call."""
+    if not rows:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new_rows = pl.DataFrame(rows)
+    if path.exists():
+        new_rows = pl.concat([pl.read_parquet(path), new_rows], how="vertical_relaxed")
+    new_rows.write_parquet(path)
 
 
 def _get_small_cpu_api_cluster(
@@ -45,6 +57,7 @@ def _get_basic_gpu_cluster_config(
     use_coiled: bool,
     coiled_region: str,
     keepalive: str = "2m",
+    n_workers: int = 6,
 ) -> dict:
     return {
         "keepalive": keepalive,
@@ -53,11 +66,29 @@ def _get_basic_gpu_cluster_config(
         # Fixed (non-adaptive) fleet: keep GPUs always-on rather than autoscaling.
         # Repeated spin-up/down costs money and adds scale-up lag at the start of
         # each matching phase; a steady fleet avoids both.
-        "n_workers": [6, 6],
+        "n_workers": [n_workers, n_workers],
         "spot_policy": "spot_with_fallback",
         "local": not use_coiled,
         "region": coiled_region,
     }
+
+
+# Every coiled function this process built, so its clusters can be shut down at the end
+_COILED_FUNCTIONS: list[Any] = []
+
+
+def _close_coiled_clusters() -> None:
+    """Shut down the Coiled clusters this process built, not others by name."""
+    for coiled_func in _COILED_FUNCTIONS:
+        # Functions sharing a name share one cluster, and reading `.cluster` remakes a
+        # closed or missing one, so only close clusters that are still live
+        status = coiled_func.cluster_status
+        if status is not None and status not in coiled.v2.cluster.TERMINATING_STATES:
+            try:
+                coiled_func.cluster.close()
+            except Exception as error:
+                print(f"Could not close Coiled cluster {coiled_func._name}: {error}")
+    _COILED_FUNCTIONS.clear()
 
 
 @overload
@@ -110,6 +141,8 @@ def _wrap_func_with_coiled_prefect_task(
     )
     def coiled_func(*args, **kwargs):
         return func(*args, **kwargs)
+
+    _COILED_FUNCTIONS.append(coiled_func)
 
     @task(
         **prefect_kwargs,

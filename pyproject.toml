@@ -42,6 +42,7 @@ dev = [
   "ipython",
   "jupyterlab",
   "alembic[tz]>=1,<2",
+  "pytest>=8,<10",
 ]
 modeling = [
   "ipython",
@@ -86,14 +87,18 @@ pipeline = [
   "allofplos>=1,<2",
   "backoff>=2,<3",
   "bokeh>=3,<4",
+  "boto3>=1,<2",
   "pyeil>=0.5.1",
   "gitpython>=3,<4",
   "py-nb-to-src>=0.3",
   "cachetools>=5,<7",
   "coiled>=1,<2",
   "dataclasses-json>=0.6,<0.7",
+  "datasets>=3",
+  "fsspec[http]>=2024",
   "ghapi>=1,<2",
   "gh-tokens-loader>=0.1,<0.2",
+  "lxml>=5,<6",
   "numpy>=1,<3",
   "parse>=1,<2",
   "pandas>=1,<3",
@@ -103,6 +108,7 @@ pipeline = [
   "pyalex>=0.20",
   "pyarrow>=12",
   "pybliometrics>=4.2,<5",
+  "pymupdf>=1,<2",
   "python-dotenv>=1,<2",
   "pyyaml>=6,<7",
   "requests>=2,<3",
@@ -125,6 +131,7 @@ Documentation = "https://evamaxfield.github.io/rs-graph"
 rs-graph-data = "rs_graph.bin.data:main"
 rs-graph-prelinked-dataset-ingestion = "rs_graph.bin.prelinked_dataset_ingestion:main"
 rs-graph-snowball-sampling-discovery = "rs_graph.bin.snowball_sampling_discovery:main"
+rs-graph-armm-inferred-source-pipeline = "rs_graph.bin.armm_inferred_source_pipeline:main"
 rs-graph-alternate-doi-discovery = "rs_graph.bin.alternate_doi_discovery:main"
 rs-graph-generate-snowball-sampling-input = "rs_graph.bin.generate_snowball_sampling_input:main"
 rs-graph-used-software-extraction = "rs_graph.bin.used_software_extraction:main"

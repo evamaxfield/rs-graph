@@ -1,0 +1,136 @@
+# armm_inferred: GitHub links found in paper text, ingested after the ARMM scores them
+
+This package finds GitHub repositories mentioned in the text of papers from nine sources that
+RS-Graph's other sources do not cover. The article-repository matching model (the ARMM,
+`binary-article-repo-em`, "optimized") then says whether each article and repository really
+belong together, and the pairs it labels "match" are stored in the RS-Graph database.
+
+The nine sources are PMC, arXiv, bioRxiv, medRxiv, Europe PMC, PsyArXiv, SocArXiv, ChemRxiv and
+EarthArXiv. Each source module only answers "what are the articles, and how do I get one
+article's text and links?" Every other step is shared.
+
+There are two pieces, both commands of `rs_graph/bin/armm_inferred_source_pipeline.py`
+(`rs-graph-armm-inferred-source-pipeline`), with one parquet between them:
+
+1. `extract-links` runs one source's `extract_github_links` function. It writes a parquet with
+   three columns: `paper_doi` (the paper's primary DOI), `alternate_dois` (a list of strings:
+   the preprint DOI when a published version was found, otherwise empty) and `github_link` (one
+   cleaned `https://github.com/owner/repo`). A paper with three repositories has three rows.
+2. `ingest` reads any parquet with those columns (it knows nothing about sources) and works like
+   the snowball sampling pipeline, one batch of rows at a time.
+
+## Extracting links
+
+```bash
+# A pilot: 20 frame rows of ChemRxiv, everything on this machine
+python -m rs_graph.bin.armm_inferred_source_pipeline extract-links chemrxiv links.parquet --sample 20
+
+# A full source on Coiled (S3 sources run on CPU workers in us-east-1, the web sources on one worker)
+caffeinate -i python -m rs_graph.bin.armm_inferred_source_pipeline extract-links pmc links.parquet --use-coiled
+```
+
+`extract.extract_github_links(source, output_path, use_coiled, sample, coiled_region)` does:
+
+1. List the source's articles (the "frame") and apply `sample`, a fixed-seed random draw.
+2. Split the frame into chunks and read each chunk's papers (`extract.fetch_chunk`), on Coiled
+   workers when `use_coiled` is set. Papers in the AWS buckets (PMC, arXiv, bioRxiv, medRxiv)
+   use many workers in `us-east-1`. The web sources use one worker, because their rate limits
+   only hold inside one process.
+3. Clean each raw link with `rs_graph.utils.code_host_parsing` (`extract.reclean_links`), build
+   one row per (article, repository) (`extract.build_pairs`) and keep only the newest bioRxiv or
+   medRxiv version of a DOI (`extract.keep_latest_version`).
+4. Run the source's own published-DOI lookup (`published_dois`). A published DOI becomes
+   `paper_doi` and the preprint DOI goes into `alternate_dois` (`extract.build_github_links_table`).
+5. Write the parquet.
+
+Finished chunks are saved in `<output name>-chunks/` beside the output, so after a disconnect
+the same command redoes only the unfinished chunks (`run_layout.py`). That folder also keeps
+every raw link with the text around it (`links/`) and every published-DOI lookup
+(`api-responses/`). The published-DOI lookups cache their answers, one file per key, in
+`research/rs-graph-armm-inferred-cache/` (`api_cache.py`).
+
+## Ingesting
+
+```bash
+# Dry run: no database; still runs the lookups and the ARMM and writes the predictions
+python -m rs_graph.bin.armm_inferred_source_pipeline ingest links.parquet armm-inferred-pmc --dry-run
+
+# A real run
+python -m rs_graph.bin.armm_inferred_source_pipeline ingest links.parquet armm-inferred-pmc path/to/rs-graph.db --use-coiled
+```
+
+For each batch of rows (500 by default; a paper whose rows straddle two batches is looked up
+once in each), the flow does:
+
+1. Parse the links into pairs (`code_host_parsing.filter_repo_paper_pairs`).
+2. Early database check: drop pairs the database already holds, under the paper's DOI or any
+   alternate DOI (`db_utils.filter_stored_pairs`). Pairs already held cost no API calls.
+3. Stage-one lookups, once per unique paper (OpenAlex, with Semantic Scholar DOI resolution
+   falling back to the alternate DOIs) and once per unique repository (GitHub metadata, README,
+   commit count), on the `open_alex_cluster` and `github_cluster` at the same time.
+4. Join the results onto the pairs and summarize errors. A paper's alternate DOIs are every
+   other DOI it is known by (its first row's alternates, Semantic Scholar's resolved DOI and
+   the one OpenAlex lacked), never the stored DOI itself.
+5. Second database check with the resolved DOI, then drop duplicate (DOI, repository) pairs.
+6. Score every pair with the ARMM on the `gpu_cluster` (`entity_matching.predict_article_repository_pairs`).
+7. Stage-two lookups for matches only: authors, institutions and grants; repository languages,
+   contributors and files.
+8. Store each match with its confidence (`db_utils.store_full_details`).
+9. Match developers and researchers (the ADAMM) and store the links.
+10. Record the batch's rows in the processed-rows cache, so a rerun skips them. A batch is
+    recorded even when it raised an error (as in the snowball sampling pipeline), but not when
+    Ctrl+C stopped it, so it is redone.
+
+Every match is stored whatever its confidence, so it can be subset later. A paper may have
+several repositories and a repository several papers. Results go to
+`rs_graph/data/files/armm-inferred-source-pipeline/<dataset source name>-v<version>/`
+(`dry-run/` below it for a dry run):
+
+```text
+predictions.parquet            every match: DOI, repository, label, confidence, model name and version
+non-match-predictions.parquet  every non-match, for logging only (never stored in the database)
+processed-rows.parquet         paper_doi and github_link of every input row already run
+```
+
+Ctrl+C stops at the next safe point (before storage); press it twice to force quit.
+
+## How a source is described
+
+Each `<source>.py` fills in an `extract.Source` and ends with
+`extract_github_links = functools.partial(extract.extract_github_links, SOURCE)`:
+- `list_articles(cache_dir)` returns the frame: one row per article with its ID, DOI and fetch
+  keys (arXiv's rows are whole tars, since the papers in a tar are only known once it is read;
+  bioRxiv's and medRxiv's are packages, and `extract.keep_latest_version` keeps the newest per
+  DOI);
+- `fetch(row)` returns the document's bytes and `read(row, data)` turns them into a
+  `documents.Paper`; or `read_in_bulk(rows, workers)` for arXiv;
+- `published_dois(rows, cache_dir, responses)` finds the published version's DOI;
+- `chunk_size` (frame rows per chunk) and `reads_from_s3` (run the fetch on many Coiled
+  workers in `us-east-1`).
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `sources.py` | the registry of the nine sources, by name |
+| `<source>.py` | one adapter per source (`osf.py` holds what PsyArXiv and SocArXiv share) |
+| `extract.py` | the `Source` type, the fetch and read driver, link cleaning and `extract_github_links` |
+| `documents.py` | format readers: JATS XML, MECA zip, LaTeX, PDF, Word |
+| `links.py` | find GitHub URLs in text |
+| `http_fetch.py` | one retrying GET, a shared rate limiter, ranged reads of S3 objects |
+| `api_cache.py` | cache every API answer on disk (definite failures too) and record it in the response table |
+| `run_layout.py` | chunk names, atomic writes, finished-chunk listing |
+
+## Adding a source
+
+1. Write `<name>.py` with `list_articles`, `fetch` and `read` (or `read_in_bulk`), a
+   `SOURCE = extract.Source(...)` and the `extract_github_links` partial. Copy the closest
+   existing adapter. `read` returns a `documents.Paper`. Set `reads_from_s3=True` only if it
+   reads from an AWS bucket in us-east-1.
+2. If the source can name the published version of a preprint, add `published_dois` (see
+   `psyarxiv.py`).
+3. Register the module in `sources.py`.
+
+## Checks
+
+The unit tests are in `rs_graph/tests/` (`python -m pytest rs_graph/tests`).

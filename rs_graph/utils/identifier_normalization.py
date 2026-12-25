@@ -4,7 +4,7 @@ import re
 
 import polars as pl
 
-DOI_PREFIX_PATTERN = r"^(?:https?://(?:dx\.)?doi\.org/|doi:)"
+DOI_PREFIX_PATTERN = r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)"
 COMPILED_DOI_PREFIX_PATTERN = re.compile(
     DOI_PREFIX_PATTERN,
     flags=re.IGNORECASE,

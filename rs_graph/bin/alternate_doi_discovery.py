@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-import requests
 import typer
 from dataclasses_json import DataClassJsonMixin
 from dotenv import load_dotenv
@@ -39,6 +38,8 @@ from rs_graph.db.utils import get_engine
 from rs_graph.enrichment.article import (
     _increment_call_count_and_check,
     _setup_open_alex,
+    get_semantic_scholar_papers_batch,
+    semantic_scholar_paper_id,
 )
 from rs_graph.utils.identifier_normalization import normalize_doi
 
@@ -49,7 +50,6 @@ app = typer.Typer()
 DEFAULT_OPEN_ALEX_TOKENS_FILE = ".open-alex-tokens.yml"
 
 # Max IDs per request for each API
-SS_BATCH_SIZE = 500
 OA_BATCH_SIZE = 50
 
 # Event used to signal a graceful shutdown on keyboard interrupt.
@@ -115,15 +115,6 @@ class ProcessingTimes:
 ###############################################################################
 
 
-def _doi_to_ss_id(doi: str) -> str:
-    """Convert a DOI to a Semantic Scholar paper ID string."""
-    normalized = normalize_doi(doi)
-    if "arxiv" in normalized:
-        search_id = normalized.split("arxiv.")[-1]
-        return f"ARXIV:{search_id}"
-    return f"DOI:{normalized}"
-
-
 def _get_dois_from_semantic_scholar_batch(
     dois: list[str],
     api_key: str | None = None,
@@ -134,53 +125,13 @@ def _get_dois_from_semantic_scholar_batch(
     Uses POST /paper/batch to fetch up to 500 papers at once.
     Returns a mapping from input DOI -> resolved DOI (or None if not found).
     """
-    results: dict[str, str | None] = {}
-
-    for chunk_start in range(0, len(dois), SS_BATCH_SIZE):
-        chunk = dois[chunk_start : chunk_start + SS_BATCH_SIZE]
-        ss_ids = [_doi_to_ss_id(doi) for doi in chunk]
-
-        url = "https://api.semanticscholar.org/graph/v1/paper/batch"
-        headers: dict[str, str] = {}
-        if api_key:
-            headers["x-api-key"] = api_key
-        params = {"fields": "externalIds"}
-
-        try:
-            response = requests.post(
-                url,
-                headers=headers,
-                params=params,
-                json={"ids": ss_ids},
-                timeout=30,
-            )
-            # Rate limit: one sleep per batch request
-            time.sleep(3.05 if not api_key else 1.05)
-
-            response.raise_for_status()
-            papers = response.json()
-
-            # Response is a list in the same order as input IDs.
-            # Entries may be None if a paper was not found.
-            for doi, paper in zip(chunk, papers, strict=False):
-                if paper is None:
-                    results[doi] = None
-                elif (
-                    "externalIds" in paper
-                    and paper["externalIds"] is not None
-                    and "DOI" in paper["externalIds"]
-                ):
-                    results[doi] = paper["externalIds"]["DOI"]
-                else:
-                    results[doi] = None
-
-        except Exception as e:
-            # On batch failure, mark all DOIs in chunk as None
-            print(f"Semantic Scholar batch request failed: {e}")
-            for doi in chunk:
-                results[doi] = None
-
-    return results
+    papers = get_semantic_scholar_papers_batch(
+        [semantic_scholar_paper_id(doi) for doi in dois], api_key
+    )
+    return {
+        doi: external_ids.get("DOI") if external_ids else None
+        for doi, external_ids in zip(dois, papers, strict=False)
+    }
 
 
 def _get_dois_from_openalex_batch(
