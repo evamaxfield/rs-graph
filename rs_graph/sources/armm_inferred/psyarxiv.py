@@ -10,6 +10,7 @@ Outputs and run scripts live in research/rs-graph-psyarxiv/.
 
 from __future__ import annotations
 
+import functools
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +48,6 @@ def published_dois(
 SOURCE = extract.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-psyarxiv",
-    article_url="https://osf.io/preprints/psyarxiv/{article_id}",
     list_articles=list_articles,
     fetch=fetch,
     read=read,
@@ -56,3 +56,6 @@ SOURCE = extract.Source(
     # OSF allows about one download a second, so a chunk is about 17 minutes
     chunk_size=1000,
 )
+
+# Writes this source's GitHub links to a parquet (see `extract.extract_github_links`)
+extract_github_links = functools.partial(extract.extract_github_links, SOURCE)

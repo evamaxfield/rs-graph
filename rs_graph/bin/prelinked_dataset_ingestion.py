@@ -7,7 +7,6 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
-from functools import partial
 from pathlib import Path
 
 import pandas as pd
@@ -34,8 +33,6 @@ from rs_graph.bin.pipeline_utils import (
 from rs_graph.db import utils as db_utils
 from rs_graph.enrichment import article, entity_matching, github
 from rs_graph.sources import joss, plos, proto, pwc, softcite_2025, softwarex
-from rs_graph.sources.armm_inferred import dataset as armm_inferred_dataset
-from rs_graph.sources.armm_inferred import sources as armm_inferred_sources
 from rs_graph.utils import code_host_parsing
 
 ###############################################################################
@@ -48,12 +45,6 @@ PRELINKED_INGESTION_SOURCE_MAP: dict[str, proto.DatasetRetrievalFunction] = {
     "softwarex": softwarex.get_dataset,
     "pwc": pwc.get_dataset,
     "softcite-2025": softcite_2025.get_dataset,
-    # One entry per armm_inferred source ("armm-pmc", "armm-arxiv", ...): the pairs its pipeline
-    # run accepted at the ARMM cutoff
-    **{
-        f"armm-{name}": partial(armm_inferred_dataset.get_dataset, name)
-        for name in armm_inferred_sources.SOURCES
-    },
 }
 
 ###############################################################################

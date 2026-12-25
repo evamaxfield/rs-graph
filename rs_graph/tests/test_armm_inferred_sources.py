@@ -1,4 +1,4 @@
-"""Tests for the readers, listers, caches and enrich helpers of armm_inferred. No network:
+"""Tests for the readers, listers, caches and extraction helpers of armm_inferred. No network:
 S3 and API calls are replaced with local stand-ins."""
 
 import gzip
@@ -18,7 +18,6 @@ from rs_graph.sources.armm_inferred import (
     arxiv,
     documents,
     eartharxiv,
-    enrich,
     extract,
     http_fetch,
     osf,
@@ -308,96 +307,50 @@ def test_eartharxiv_keeps_the_api_doi_in_its_frame_row(tmp_path: Path) -> None:
 
 
 ###############################################################################
-# GitHub tokens
+# Extraction helpers
 
 
-def _fake_github(monkeypatch: pytest.MonkeyPatch, all_tokens: list[str], working: set[str]):
-    """Make `working_github_tokens` see these tokens, with GitHub accepting only `working`."""
-
-    class Response:
-        def __init__(self, token: str) -> None:
-            self.status_code = 200 if token.removeprefix("Bearer ") in working else 401
-
-    monkeypatch.setattr(enrich, "load_gh_tokens", lambda path: set(all_tokens))
-    monkeypatch.setattr(enrich, "remember_github_token_names", lambda path: None)
-    monkeypatch.setattr(
-        enrich.requests, "get", lambda url, headers, timeout: Response(headers["Authorization"])
-    )
-
-
-def test_the_run_stops_when_fewer_than_three_github_tokens_work(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _fake_github(monkeypatch, ["t1", "t2", "t3", "t4"], {"t1", "t2"})
-    with pytest.raises(enrich.NotEnoughGitHubTokensError):
-        enrich.working_github_tokens("unused.yml")
-
-
-def test_revoked_tokens_are_dropped_and_the_rest_kept(monkeypatch: pytest.MonkeyPatch) -> None:
-    _fake_github(monkeypatch, ["t1", "t2", "t3", "t4"], {"t1", "t2", "t3"})
-    assert enrich.working_github_tokens("unused.yml") == ["t1", "t2", "t3"]
-
-
-###############################################################################
-# Enrich helpers
-
-
-def test_keep_latest_version_supersedes_older_packages_of_a_doi() -> None:
+def test_keep_latest_version_drops_older_packages_of_a_doi() -> None:
     pairs = pl.DataFrame(
         {
             "article_id": ["k1", "k2", "k3"],
             "source_doi": ["10.1/a", "10.1/a", "10.1/b"],
             "repo_identifier": ["o/r", "o/r", "o/r"],
             "last_modified": [1, 2, 1],
-            "status": ["pending_score"] * 3,
         }
     )
-    result = enrich.keep_latest_version(pairs).sort("article_id")
-    assert result["status"].to_list() == [
-        "superseded_version",
-        "pending_score",
-        "pending_score",
-    ]
+    result = extract.keep_latest_version(pairs).sort("article_id")
+    assert result["article_id"].to_list() == ["k2", "k3"]
 
 
 def test_keep_latest_version_leaves_other_sources_alone() -> None:
-    pairs = pl.DataFrame({"article_id": ["a"], "status": ["pending_score"]})
-    assert enrich.keep_latest_version(pairs).equals(pairs)
+    pairs = pl.DataFrame({"article_id": ["a"]})
+    assert extract.keep_latest_version(pairs).equals(pairs)
 
 
-def test_flag_in_rs_graph_checks_every_doi_of_the_pair() -> None:
-    check = pl.DataFrame({"doi": ["10.1/published"], "repo_identifier": ["o/r"]})
-    pairs = pl.DataFrame(
-        {
-            "article_id": ["a", "b", "c"],
-            "repo_identifier": ["o/r", "o/r", "o/other"],
-            "primary_doi": ["10.1/Published", "10.1/preprint", "10.1/published"],
-            "alternate_doi": [None, None, None],
-            "semantic_scholar_doi": [None, "https://doi.org/10.1/published", None],
-        },
-        schema_overrides={"alternate_doi": pl.String},
-    )
-    flagged = enrich.flag_in_rs_graph(pairs, check).sort("article_id")
-    # a: primary matches (case ignored); b: Semantic Scholar's DOI matches; c: other repository
-    assert flagged["in_rs_graph"].to_list() == [True, True, False]
-
-
-def test_add_dois_prefers_the_source_lookup_then_semantic_scholar() -> None:
+def test_published_doi_becomes_the_paper_doi_and_the_preprint_an_alternate() -> None:
     pairs = pl.DataFrame(
         {
             "article_id": ["a", "b", "c"],
             "source_doi": ["10.1/pre-a", "10.1/pre-b", "10.1/pre-c"],
+            "repo_url": ["https://github.com/o/r"] * 3,
         }
     )
-    semantic_scholar = {
-        "10.1/pre-a": {"DOI": "10.1/ss-a"},
-        "10.1/pre-b": {"DOI": "10.1/ss-b"},
-        "10.1/pre-c": None,
-    }
-    result = enrich.add_dois(pairs, semantic_scholar, {"a": "10.1/lookup-a"}).sort("article_id")
-    assert result["primary_doi"].to_list() == ["10.1/lookup-a", "10.1/ss-b", "10.1/pre-c"]
-    assert result["doi_source"].to_list() == ["source_lookup", "semantic_scholar", "source_doi"]
-    assert result["alternate_doi"].to_list() == ["10.1/pre-a", "10.1/pre-b", None]
+    published = {"a": "https://doi.org/10.1/Journal-A", "b": "10.1/pre-b", "c": None}
+    result = extract.build_github_links_table(pairs, published).sort("github_link", "paper_doi")
+    assert result["paper_doi"].to_list() == ["10.1/journal-a", "10.1/pre-b", "10.1/pre-c"]
+    assert result["alternate_dois"].to_list() == [["10.1/pre-a"], [], []]
+
+
+def test_a_paper_repository_pair_appears_once() -> None:
+    pairs = pl.DataFrame(
+        {
+            "article_id": ["a", "b"],
+            "source_doi": ["10.1/x", "10.1/x"],
+            "repo_url": ["https://github.com/o/r"] * 2,
+        }
+    )
+    assert len(extract.build_github_links_table(pairs, {})) == 1
 
 
 def test_a_source_must_read_one_way_or_the_other() -> None:
@@ -405,6 +358,5 @@ def test_a_source_must_read_one_way_or_the_other() -> None:
         extract.Source(
             name="x",
             data_folder="x",
-            article_url="",
             list_articles=lambda cache: pl.DataFrame(),
         )

@@ -10,6 +10,7 @@ research/rs-graph-pmc-github/.
 
 from __future__ import annotations
 
+import functools
 import json
 from pathlib import Path
 from typing import Any
@@ -129,7 +130,6 @@ def published_dois(
 SOURCE = extract.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-pmc-github",
-    article_url="https://pmc.ncbi.nlm.nih.gov/articles/{article_id}/",
     list_articles=list_articles,
     fetch=fetch,
     read=read,
@@ -139,3 +139,6 @@ SOURCE = extract.Source(
     chunk_size=2000,
     reads_from_s3=True,
 )
+
+# Writes this source's GitHub links to a parquet (see `extract.extract_github_links`)
+extract_github_links = functools.partial(extract.extract_github_links, SOURCE)

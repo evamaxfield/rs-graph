@@ -37,6 +37,8 @@ class BasicRepositoryDocumentPair(DataClassJsonMixin):
     repo_url: str
     paper_doi: str
     paper_extra_data: dict | None = None
+    # Other DOIs of the same paper (for example its preprint)
+    paper_alternate_dois: list[str] | None = None
 
 
 @dataclass
@@ -116,9 +118,13 @@ class ExpandedRepositoryDocumentPair(DataClassJsonMixin):
     source: str
     paper_doi: str
     paper_extra_data: dict | None = None
+    # Other DOIs of the same paper (for example its preprint), stored as alternate DOIs
+    paper_alternate_dois: list[str] | None = None
 
     # Added after processing
     repo_parts: RepoParts | None = None
+    # The raw OpenAlex work, kept so a later step can reuse it instead of fetching again
+    pyalex_work: dict | None = None
     open_alex_results: OpenAlexResultModels | None = None
     github_results: GitHubResultModels | None = None
 
@@ -180,6 +186,16 @@ class DeveloperRepositoryDetails(DataClassJsonMixin):
     developer_account_username: str
     github_result_models: GitHubResultModels
     is_extended: bool = False
+
+
+@dataclass
+class ArticleRepositoryPrediction(DataClassJsonMixin):
+    """The article-repository matching model's answer for one pair, match or not."""
+
+    label: str
+    confidence: float
+    model_name: str
+    model_version: str
 
 
 @dataclass

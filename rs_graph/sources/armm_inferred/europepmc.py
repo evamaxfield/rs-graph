@@ -8,6 +8,7 @@ article's record. Outputs and run scripts live in research/rs-graph-europepmc/.
 
 from __future__ import annotations
 
+import functools
 from pathlib import Path
 from typing import Any
 
@@ -117,10 +118,12 @@ def published_dois(
 SOURCE = extract.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-europepmc",
-    article_url="https://europepmc.org/article/PPR/{article_id}",
     list_articles=list_articles,
     fetch=fetch,
     read=read,
     workers=16,
     published_dois=published_dois,
 )
+
+# Writes this source's GitHub links to a parquet (see `extract.extract_github_links`)
+extract_github_links = functools.partial(extract.extract_github_links, SOURCE)

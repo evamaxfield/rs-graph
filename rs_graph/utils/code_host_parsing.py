@@ -366,6 +366,7 @@ def _wrapped_parse_code_host_url(
             ),
             paper_doi=pair.paper_doi,
             paper_extra_data=pair.paper_extra_data,
+            paper_alternate_dois=pair.paper_alternate_dois,
         )
 
     except ValueError as e:

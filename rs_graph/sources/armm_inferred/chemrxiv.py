@@ -1,7 +1,7 @@
 """ChemRxiv: the abstract of each preprint, from Crossref (the PDFs sit behind Cloudflare).
 
-ChemRxiv's PDFs sit behind Cloudflare, so only abstracts are read, and rows say
-`text_scope = abstract`: the counts are a floor. The list of preprints and the abstracts come
+ChemRxiv's PDFs sit behind Cloudflare, so only abstracts are read: the link counts are a
+floor. The list of preprints and the abstracts come
 from Crossref's records under the ChemRxiv DOI prefix, and the published DOI is Crossref's
 `is-preprint-of` relation. Outputs and run scripts live in
 research/rs-graph-chemrxiv/.
@@ -9,6 +9,7 @@ research/rs-graph-chemrxiv/.
 
 from __future__ import annotations
 
+import functools
 import re
 import time
 from pathlib import Path
@@ -132,11 +133,12 @@ def published_dois(
 SOURCE = extract.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-chemrxiv",
-    article_url="https://doi.org/{article_id}",
     list_articles=list_articles,
     fetch=fetch,
     read=read,
-    text_scope="abstract",
     workers=1,
     published_dois=published_dois,
 )
+
+# Writes this source's GitHub links to a parquet (see `extract.extract_github_links`)
+extract_github_links = functools.partial(extract.extract_github_links, SOURCE)

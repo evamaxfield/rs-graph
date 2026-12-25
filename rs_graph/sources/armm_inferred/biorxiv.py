@@ -7,12 +7,13 @@ with another bucket and API server, so `meca_source` builds both. Outputs and ru
 in research/rs-graph-biorxiv/.
 
 A package's key does not hold the preprint's DOI, which is only known once the XML is read. So
-`list_articles` gives one row per package with its last-modified time, and the enrich step keeps
-the newest package per DOI (see `enrich.keep_latest_version`).
+`list_articles` gives one row per package with its last-modified time, and the extraction keeps
+the newest package per DOI (see `extract.keep_latest_version`).
 """
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -95,7 +96,7 @@ def published_dois_for(
     return lookup
 
 
-def meca_source(name: str, bucket: str, article_url: str) -> extract.Source:
+def meca_source(name: str, bucket: str) -> extract.Source:
     """Build the source for one bioRxiv-family server (bioRxiv or medRxiv)."""
 
     def list_articles(cache_dir: Path) -> pl.DataFrame:
@@ -114,7 +115,6 @@ def meca_source(name: str, bucket: str, article_url: str) -> extract.Source:
     return extract.Source(
         name=name,
         data_folder=f"rs-graph-{name}",
-        article_url=article_url,
         list_articles=list_articles,
         fetch=fetch,
         read=read,
@@ -125,4 +125,7 @@ def meca_source(name: str, bucket: str, article_url: str) -> extract.Source:
     )
 
 
-SOURCE = meca_source(SOURCE_NAME, BUCKET, "https://www.biorxiv.org/content/{source_doi}")
+SOURCE = meca_source(SOURCE_NAME, BUCKET)
+
+# Writes this source's GitHub links to a parquet (see `extract.extract_github_links`)
+extract_github_links = functools.partial(extract.extract_github_links, SOURCE)

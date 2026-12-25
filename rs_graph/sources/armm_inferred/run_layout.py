@@ -1,4 +1,4 @@
-"""Where a run keeps its files on the Mac, and how its work is split into chunks.
+"""Where a link-extraction run keeps its files, and how its work is split into chunks.
 
 A **chunk** is a fixed slice of a stage's work, written to disk as one set of files the moment
 it finishes. It is the unit of restart: after a disconnect, a rerun lists the finished chunks
@@ -26,23 +26,14 @@ from . import api_cache
 
 ###############################################################################
 
-# The folder under each source's `outputs/` that a run writes to
-FULL_RUN_NAME = "armm-inferred-full"
-SAMPLE_RUN_NAME = "armm-inferred-sample"
-
-# The tables a run writes, one folder each (see README.md for what they hold)
+# The tables a fetch run writes, one folder each
 FETCH = "fetch"
 LINKS = "links"
 ARTICLES_WITH_LINKS = "articles-with-links"
-PAIRS = "pairs"
 API_RESPONSES = "api-responses"
-ARMM_INPUTS = "armm-inputs"
-ARMM_SCORES = "armm-scores"
 
-# The tables of each chunked stage, in the order they are written; the last one is the marker
+# The fetch stage tables in the order they are written; the last one is the done marker
 FETCH_STAGE_TABLES = (LINKS, ARTICLES_WITH_LINKS, FETCH)
-LOOKUP_STAGE_TABLES = (API_RESPONSES, ARMM_INPUTS, PAIRS)
-SCORE_STAGE_TABLES = (ARMM_SCORES,)
 
 TEMPORARY_SUFFIX = ".tmp"
 

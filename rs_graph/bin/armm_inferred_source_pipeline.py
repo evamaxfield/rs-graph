@@ -1,0 +1,755 @@
+#!/usr/bin/env python
+
+"""Find GitHub links in a source's papers and ingest the ones the ARMM says belong.
+
+Two commands:
+
+- `extract-links` writes a parquet of `paper_doi`, `alternate_dois` and `github_link` for one of
+  the `armm_inferred` sources (see `rs_graph/sources/armm_inferred/README.md`).
+- `ingest` reads any parquet with those columns and works like the snowball sampling pipeline,
+  one batch of rows at a time. Each batch looks up what the article-repository matching model
+  (the ARMM) needs, skips pairs the database already holds, scores the rest on a GPU cluster,
+  looks up the remaining details for matches only, stores them and runs the author-developer
+  matching model (the ADAMM). Every match is stored with its confidence, whatever the
+  confidence, so it can be subset later.
+"""
+
+import itertools
+import os
+import signal
+import time
+import traceback
+from collections.abc import Iterable
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+import typer
+from dotenv import load_dotenv
+from gh_tokens_loader import GitHubTokensCycler
+from prefect import flow, unmapped
+from sci_soft_models import binary_article_repo_em
+from tqdm import tqdm
+
+from rs_graph import __version__ as rs_graph_version
+from rs_graph import types
+from rs_graph.bin.pipeline_utils import (
+    DEFAULT_GITHUB_TOKENS_FILE,
+    DEFAULT_OPEN_ALEX_TOKENS_FILE,
+    _append_rows_to_parquet,
+    _close_coiled_clusters,
+    _get_basic_gpu_cluster_config,
+    _get_small_cpu_api_cluster,
+    _load_open_alex_tokens,
+    _wrap_func_with_coiled_prefect_task,
+)
+from rs_graph.bin.snowball_sampling_discovery import (
+    _handle_sigint,
+    _shutdown_requested,
+    _summarize_errors,
+)
+from rs_graph.data import DATA_FILES_DIR
+from rs_graph.db import models as db_models
+from rs_graph.db import utils as db_utils
+from rs_graph.enrichment import article, entity_matching, github
+from rs_graph.sources.armm_inferred import extract, sources
+from rs_graph.utils import code_host_parsing
+
+###############################################################################
+
+app = typer.Typer()
+
+RESULTS_DIR = DATA_FILES_DIR / "armm-inferred-source-pipeline"
+DRY_RUN_FOLDER_NAME = "dry-run"
+PREDICTIONS_FILE_NAME = "predictions.parquet"
+NON_MATCH_PREDICTIONS_FILE_NAME = "non-match-predictions.parquet"
+PROCESSED_ROWS_FILE_NAME = "processed-rows.parquet"
+
+###############################################################################
+# Helpers shared by the steps
+
+
+def _repository_key(repository: types.RepoParts | db_models.Repository) -> str:
+    """Return `owner/name`, lowercased because GitHub ignores case.
+
+    Every step that groups or matches repositories uses this, so they all agree.
+    """
+    return f"{repository.owner}/{repository.name}".lower()
+
+
+def _typed_repository_key(pair: types.ExpandedRepositoryDocumentPair) -> str:
+    """Return the repository key of the link as it was typed in the paper."""
+    assert pair.repo_parts is not None
+    return _repository_key(pair.repo_parts)
+
+
+def _stored_key(pair: types.ExpandedRepositoryDocumentPair) -> tuple[str, str]:
+    """Return the (resolved DOI, repository key) a pair will be stored under."""
+    assert pair.open_alex_results is not None and pair.github_results is not None
+    return (
+        pair.open_alex_results.document_model.doi,
+        _repository_key(pair.github_results.repository_model),
+    )
+
+
+def _gather_results(keys: list[str], futures: Iterable[Any], label: str) -> dict[str, Any]:
+    """Wait for the futures, report the errors and return the successful results by key."""
+    results = dict(zip(keys, (future.result() for future in futures), strict=True))
+    errors = [result for result in results.values() if isinstance(result, types.ErrorResult)]
+    if errors:
+        _summarize_errors(errors, label)
+
+    return {
+        key: result
+        for key, result in results.items()
+        if not isinstance(result, types.ErrorResult)
+    }
+
+
+def _attach_results(
+    pairs: list[types.ExpandedRepositoryDocumentPair],
+    papers: dict[str, types.ExpandedRepositoryDocumentPair],
+    repositories: dict[str, types.GitHubResultModels],
+) -> list[types.ExpandedRepositoryDocumentPair]:
+    """Give each pair its paper's and repository's results; pairs missing either are dropped.
+
+    Papers are keyed by the DOI as given and repositories by the typed repository key.
+    """
+    attached_pairs = []
+    for pair in pairs:
+        paper = papers.get(pair.paper_doi)
+        repository = repositories.get(_typed_repository_key(pair))
+        if paper is not None and repository is not None:
+            pair.open_alex_results = paper.open_alex_results
+            pair.pyalex_work = paper.pyalex_work
+            pair.github_results = repository
+            attached_pairs.append(pair)
+
+    return attached_pairs
+
+
+def _prep_pair_for_matching(
+    pair: types.ExpandedRepositoryDocumentPair,
+) -> binary_article_repo_em.InferenceReadyArticleRepositoryPair | types.ErrorResult:
+    """Build the input the ARMM reads for one pair from its stage-one results."""
+    try:
+        assert pair.open_alex_results is not None and pair.github_results is not None
+        return entity_matching.to_inference_ready_pair(
+            pair.open_alex_results, pair.github_results
+        )
+
+    except Exception as e:
+        return types.ErrorResult(
+            source=pair.source,
+            step="prep-article-repo-matching",
+            identifier=f"{pair.paper_doi}-{_typed_repository_key(pair)}",
+            error=str(e),
+            traceback=traceback.format_exc(),
+        )
+
+
+###############################################################################
+# Stage one: what the ARMM needs (run on the OpenAlex and GitHub clusters)
+
+
+def _look_up_paper_for_matching(
+    paper_doi: str,
+    alternate_dois: list[str],
+    source: str,
+    open_alex_token: str,
+    semantic_scholar_api_key: str,
+) -> types.ExpandedRepositoryDocumentPair | types.ErrorResult:
+    """Get a paper's OpenAlex work and the details the ARMM reads (no authors or grants yet)."""
+    try:
+        # Resolve the DOI, falling back to the alternate DOIs when OpenAlex lacks the primary
+        resolved_doi, resolved_alternate_dois, pyalex_work = (
+            article.resolve_doi_and_get_open_alex_work(
+                paper_doi=paper_doi,
+                open_alex_token=open_alex_token,
+                semantic_scholar_api_key=semantic_scholar_api_key,
+                fallback_dois=alternate_dois,
+            )
+        )
+    except Exception as e:
+        return types.ErrorResult(
+            source=source,
+            step="open-alex-work-lookup",
+            identifier=paper_doi,
+            error=str(e),
+            traceback=traceback.format_exc(),
+        )
+
+    open_alex_results = article.process_article(
+        paper_doi=resolved_doi,
+        source=source,
+        open_alex_token=open_alex_token,
+        semantic_scholar_api_key=semantic_scholar_api_key,
+        fetch_author_details=False,
+        fetch_grant_details=False,
+        existing_pyalex_work=pyalex_work,
+        skip_semantic_scholar=True,
+    )
+    if isinstance(open_alex_results, types.ErrorResult):
+        return open_alex_results
+
+    # Every other DOI the paper is known by is stored as an alternate DOI
+    open_alex_results.document_alternate_dois = resolved_alternate_dois
+
+    return types.ExpandedRepositoryDocumentPair(
+        source=source,
+        paper_doi=paper_doi,
+        paper_alternate_dois=alternate_dois,
+        pyalex_work=pyalex_work,
+        open_alex_results=open_alex_results,
+    )
+
+
+def _look_up_repository_for_matching(
+    repo_parts: types.RepoParts,
+    source: str,
+    github_api_key: str,
+) -> types.GitHubResultModels | types.ErrorResult:
+    """Get a repository's metadata, README and commit count: what the ARMM reads."""
+    return github.process_github_repo(
+        source=source,
+        repo_parts=repo_parts,
+        github_api_key=github_api_key,
+        fetch_repo_data=True,
+        fetch_repo_languages=False,
+        fetch_repo_readme=True,
+        fetch_repo_contributors=False,
+        fetch_repo_commits_count=True,
+        fetch_repo_files=False,
+    )
+
+
+###############################################################################
+# Stage two: what storage needs, for matches only (run on the same clusters)
+
+
+def _complete_matched_paper(
+    paper_pair: types.ExpandedRepositoryDocumentPair,
+    open_alex_token: str,
+    semantic_scholar_api_key: str,
+) -> types.ExpandedRepositoryDocumentPair | types.ErrorResult:
+    """Add the authors, institutions and grants to a matched paper's OpenAlex results."""
+    assert paper_pair.open_alex_results is not None
+    open_alex_results = article.process_article(
+        paper_doi=paper_pair.open_alex_results.document_model.doi,
+        source=paper_pair.source,
+        open_alex_token=open_alex_token,
+        semantic_scholar_api_key=semantic_scholar_api_key,
+        existing_pyalex_work=paper_pair.pyalex_work,
+        existing_open_alex_results=paper_pair.open_alex_results,
+    )
+    if isinstance(open_alex_results, types.ErrorResult):
+        return open_alex_results
+
+    return replace(paper_pair, open_alex_results=open_alex_results)
+
+
+def _complete_matched_repository(
+    pair: types.ExpandedRepositoryDocumentPair,
+    github_api_key: str,
+) -> types.GitHubResultModels | types.ErrorResult:
+    """Add the languages, contributors and files to a matched repository's GitHub results."""
+    assert pair.repo_parts is not None
+    return github.process_github_repo(
+        source=pair.source,
+        repo_parts=pair.repo_parts,
+        github_api_key=github_api_key,
+        # Already have these from stage one
+        fetch_repo_data=False,
+        fetch_repo_languages=True,
+        fetch_repo_readme=False,
+        fetch_repo_contributors=True,
+        fetch_repo_commits_count=False,
+        fetch_repo_files=True,
+        existing_github_results=pair.github_results,
+    )
+
+
+###############################################################################
+# One batch
+
+
+@flow(log_prints=True, validate_parameters=False)
+def _armm_inferred_source_flow(  # noqa: C901
+    rows: list[dict],
+    dataset_source_name: str,
+    results_folder: Path,
+    article_repository_matching_batch_size: int,
+    gpu_workers: int,
+    database_path: str | None,
+    use_coiled: bool,
+    coiled_region: str,
+    cycled_github_tokens: GitHubTokensCycler,
+    open_alex_tokens: list[str],
+    semantic_scholar_api_key: str,
+) -> dict[str, int] | None:
+    """Run one batch of rows; return the step counts, or None if stopped early.
+
+    With no `database_path` this is a dry run: it skips both database checks, the storage and
+    the ADAMM, and writes its results to the dry-run folder it was given.
+    """
+    n_github_tokens = len(cycled_github_tokens)
+    cycled_open_alex_tokens = itertools.cycle(open_alex_tokens)
+    n_open_alex_tokens = len(open_alex_tokens)
+
+    # Preconstruct all wrapped tasks, on the same clusters as the snowball sampling pipeline
+    open_alex_cluster_kwargs = _get_small_cpu_api_cluster(
+        n_workers=n_open_alex_tokens, use_coiled=use_coiled, coiled_region=coiled_region
+    )
+    github_cluster_kwargs = _get_small_cpu_api_cluster(
+        n_workers=n_github_tokens, use_coiled=use_coiled, coiled_region=coiled_region
+    )
+    gpu_cluster_kwargs = _get_basic_gpu_cluster_config(
+        use_coiled=use_coiled, coiled_region=coiled_region, n_workers=gpu_workers
+    )
+    look_up_paper_task = _wrap_func_with_coiled_prefect_task(
+        _look_up_paper_for_matching,
+        coiled_func_name="open_alex_cluster",
+        coiled_kwargs=open_alex_cluster_kwargs,
+    )
+    look_up_repository_task = _wrap_func_with_coiled_prefect_task(
+        _look_up_repository_for_matching,
+        coiled_func_name="github_cluster",
+        coiled_kwargs=github_cluster_kwargs,
+    )
+    predict_task = _wrap_func_with_coiled_prefect_task(
+        entity_matching.predict_article_repository_pairs,
+        coiled_func_name="gpu_cluster",
+        coiled_kwargs=gpu_cluster_kwargs,
+        environ={
+            "HF_TOKEN": os.environ["HF_TOKEN"],
+            "HF_AUTH_TOKEN": os.environ["HF_AUTH_TOKEN"],
+        },
+    )
+    complete_paper_task = _wrap_func_with_coiled_prefect_task(
+        _complete_matched_paper,
+        coiled_func_name="open_alex_cluster",
+        coiled_kwargs=open_alex_cluster_kwargs,
+    )
+    complete_repository_task = _wrap_func_with_coiled_prefect_task(
+        _complete_matched_repository,
+        coiled_func_name="github_cluster",
+        coiled_kwargs=github_cluster_kwargs,
+    )
+    match_devs_and_researchers_task = _wrap_func_with_coiled_prefect_task(
+        entity_matching.match_devs_and_researchers,
+        coiled_func_name="gpu_cluster",
+        coiled_kwargs=gpu_cluster_kwargs,
+    )
+
+    # Step 1: parse the links into pairs; unparseable links are dropped
+    print("Parsing repository links...")
+    pairs = code_host_parsing.filter_repo_paper_pairs(
+        [
+            types.BasicRepositoryDocumentPair(
+                source=dataset_source_name,
+                repo_url=row["github_link"],
+                paper_doi=row["paper_doi"],
+                paper_alternate_dois=row["alternate_dois"],
+            )
+            for row in rows
+        ]
+    ).successful_results
+
+    # Step 2: early database check, before any API call is made for a pair
+    if database_path is not None:
+        print("Filtering out pairs already in the database...")
+        pairs = db_utils.filter_stored_pairs(pairs=pairs, database_path=database_path)
+
+    if _shutdown_requested.is_set():
+        print("Shutdown requested — exiting before lookups.")
+        return None
+
+    # Step 3: stage-one lookups, once per unique paper and repository, on both clusters at once
+    # (a paper's first row gives the alternate DOIs it is looked up with)
+    paper_alternate_dois: dict[str, list[str]] = {}
+    for pair in pairs:
+        paper_alternate_dois.setdefault(pair.paper_doi, pair.paper_alternate_dois or [])
+    unique_repo_parts = {
+        _typed_repository_key(pair): pair.repo_parts for pair in pairs if pair.repo_parts
+    }
+    print(f"Looking up {len(paper_alternate_dois)} papers in OpenAlex...")
+    paper_futures = look_up_paper_task.map(
+        paper_doi=list(paper_alternate_dois),
+        alternate_dois=list(paper_alternate_dois.values()),
+        source=unmapped(dataset_source_name),
+        open_alex_token=[next(cycled_open_alex_tokens) for _ in paper_alternate_dois],
+        semantic_scholar_api_key=unmapped(semantic_scholar_api_key),
+    )
+    print(f"Looking up {len(unique_repo_parts)} repositories on GitHub...")
+    repository_futures = look_up_repository_task.map(
+        repo_parts=list(unique_repo_parts.values()),
+        source=unmapped(dataset_source_name),
+        github_api_key=[next(cycled_github_tokens) for _ in unique_repo_parts],
+    )
+
+    # Step 4: join the results back onto the pairs
+    pairs = _attach_results(
+        pairs,
+        papers=_gather_results(list(paper_alternate_dois), paper_futures, "paper lookup"),
+        repositories=_gather_results(
+            list(unique_repo_parts), repository_futures, "repository lookup"
+        ),
+    )
+
+    if _shutdown_requested.is_set():
+        print("Shutdown requested — exiting before matching.")
+        return None
+
+    # Step 5: second database check, now with the resolved DOI and every alternate DOI, then
+    # one pair per resolved (DOI, repository) because two rows can resolve to the same
+    if database_path is not None:
+        print("Filtering out resolved pairs already in the database...")
+        pairs = db_utils.filter_stored_pairs(pairs=pairs, database_path=database_path)
+    unique_pairs: dict[tuple[str, str], types.ExpandedRepositoryDocumentPair] = {}
+    for pair in pairs:
+        unique_pairs.setdefault(_stored_key(pair), pair)
+    pairs = list(unique_pairs.values())
+
+    # Step 6: score every pair with the ARMM on the GPU cluster
+    print("Preparing for article-repository matching...")
+    prepped_pairs = [(pair, _prep_pair_for_matching(pair)) for pair in pairs]
+    prep_errors = [prep for _, prep in prepped_pairs if isinstance(prep, types.ErrorResult)]
+    if prep_errors:
+        _summarize_errors(prep_errors, "article-repository matching prep")
+    scorable_pairs = [
+        (pair, prep) for pair, prep in prepped_pairs if not isinstance(prep, types.ErrorResult)
+    ]
+
+    print(f"Scoring {len(scorable_pairs)} article-repository pairs...")
+    pair_batches = list(
+        itertools.batched(scorable_pairs, article_repository_matching_batch_size)
+    )
+    prediction_futures = predict_task.map(
+        inference_ready_pairs=[[prep for _, prep in batch] for batch in pair_batches],
+    )
+    scored: list[
+        tuple[types.ExpandedRepositoryDocumentPair, types.ArticleRepositoryPrediction]
+    ] = []
+    for pair_batch, future in zip(pair_batches, prediction_futures, strict=True):
+        batch_predictions = future.result()
+        if isinstance(batch_predictions, types.ErrorResult):
+            print(f"Scoring batch failed: {batch_predictions.error}")
+            continue
+        scored.extend(
+            (pair, prediction)
+            for (pair, _), prediction in zip(pair_batch, batch_predictions, strict=True)
+        )
+
+    # Every prediction is kept; the matches (any confidence) go on to storage
+    prediction_rows = []
+    matched_pairs = []
+    for pair, prediction in scored:
+        resolved_doi, repository_key = _stored_key(pair)
+        prediction_rows.append(
+            {
+                "paper_doi": resolved_doi,
+                "github_link": f"https://github.com/{repository_key}",
+                "label": prediction.label,
+                "confidence": prediction.confidence,
+                "model_name": prediction.model_name,
+                "model_version": prediction.model_version,
+            }
+        )
+        if prediction.label == "match":
+            pair.document_repository_link_metadata = types.DocumentRepositoryLinkMetadata(
+                model_name=prediction.model_name,
+                model_version=prediction.model_version,
+                model_confidence=prediction.confidence,
+            )
+            matched_pairs.append(pair)
+    print(f"{len(matched_pairs)} matches, {len(scored) - len(matched_pairs)} non-matches.")
+
+    if _shutdown_requested.is_set():
+        print("Shutdown requested — exiting before stage-two lookups.")
+        return None
+
+    # Step 7: stage-two lookups for matches only, once per unique paper and repository
+    papers_to_complete = {pair.paper_doi: pair for pair in matched_pairs}
+    repositories_to_complete = {_typed_repository_key(pair): pair for pair in matched_pairs}
+    print(f"Getting authors and grants for {len(papers_to_complete)} matched papers...")
+    completed_paper_futures = complete_paper_task.map(
+        paper_pair=list(papers_to_complete.values()),
+        open_alex_token=[next(cycled_open_alex_tokens) for _ in papers_to_complete],
+        semantic_scholar_api_key=unmapped(semantic_scholar_api_key),
+    )
+    print(
+        f"Getting languages, contributors and files for "
+        f"{len(repositories_to_complete)} matched repositories..."
+    )
+    completed_repository_futures = complete_repository_task.map(
+        pair=list(repositories_to_complete.values()),
+        github_api_key=[next(cycled_github_tokens) for _ in repositories_to_complete],
+    )
+    ready_for_storage = _attach_results(
+        matched_pairs,
+        papers=_gather_results(
+            list(papers_to_complete), completed_paper_futures, "matched paper lookup"
+        ),
+        repositories=_gather_results(
+            list(repositories_to_complete),
+            completed_repository_futures,
+            "matched repository lookup",
+        ),
+    )
+
+    # Check for graceful shutdown before the results and storage are written
+    if _shutdown_requested.is_set():
+        print("Shutdown requested — skipping storage for this batch.")
+        return None
+
+    print("Storing prediction results...")
+    _append_rows_to_parquet(
+        [row for row in prediction_rows if row["label"] == "match"],
+        results_folder / PREDICTIONS_FILE_NAME,
+    )
+    _append_rows_to_parquet(
+        [row for row in prediction_rows if row["label"] != "match"],
+        results_folder / NON_MATCH_PREDICTIONS_FILE_NAME,
+    )
+    # "completed" counts the matches whose stage-two lookups all worked, so a dry run shows it
+    counts = {
+        "scored": len(scored),
+        "matches": len(matched_pairs),
+        "completed": len(ready_for_storage),
+        "stored": 0,
+    }
+    if database_path is None:
+        return counts
+
+    # Step 8: store the matches
+    print("Storing full details of article-repository pairs...")
+    stored_pairs: list[types.StoredRepositoryDocumentPair] = []
+    for pair in ready_for_storage:
+        # Pairs may share models, and storing a pair fills in the models' database IDs
+        stored_pair = db_utils.store_full_details(
+            pair=deepcopy(pair), database_path=database_path
+        )
+        if isinstance(stored_pair, types.ErrorResult):
+            print(
+                f"Error storing full details for {stored_pair.identifier}: {stored_pair.error}"
+            )
+        else:
+            stored_pairs.append(stored_pair)
+        time.sleep(0.05)
+    counts["stored"] = len(stored_pairs)
+
+    # Step 9: match developers and researchers (the ADAMM) and store the links
+    print("Matching developers and researchers...")
+    dev_researcher_futures = match_devs_and_researchers_task.map(pair=stored_pairs)
+    for future in dev_researcher_futures:
+        dev_researcher_result = future.result()
+        if isinstance(dev_researcher_result, types.ErrorResult):
+            print(
+                f"Error matching dev-researcher link for {dev_researcher_result.identifier}: "
+                f"{dev_researcher_result.error}"
+            )
+        else:
+            db_utils.store_dev_researcher_em_links(
+                pair=dev_researcher_result,
+                database_path=database_path,
+            )
+            time.sleep(0.05)
+
+    return counts
+
+
+###############################################################################
+# Commands
+
+
+@app.command()
+def extract_links(
+    source: str = typer.Argument(
+        help=f"The source to extract links from, one of: {', '.join(sources.SOURCES)}.",
+    ),
+    output_path: str = typer.Argument(
+        help="Where to write the parquet of paper_doi, alternate_dois and github_link.",
+    ),
+    use_coiled: bool = False,
+    sample: int | None = None,
+    coiled_region: str = extract.S3_COILED_REGION,
+    fetch_workers: int = 64,
+) -> None:
+    """
+    Find the GitHub links in one source's papers and write them to a parquet.
+
+    `--sample N` keeps only N rows of the source's article list, for a pilot.
+    """
+    if source not in sources.SOURCES:
+        raise typer.BadParameter(
+            f"unknown source {source}; choose from {list(sources.SOURCES)}"
+        )
+
+    # Ignore prefect task introspection warnings
+    os.environ["PREFECT_TASK_INTROSPECTION_WARN_THRESHOLD"] = "0"
+
+    extract.extract_github_links(
+        sources.SOURCES[source],
+        output_path=output_path,
+        use_coiled=use_coiled,
+        sample=sample,
+        coiled_region=coiled_region,
+        fetch_workers=fetch_workers,
+    )
+
+
+@app.command()
+def ingest(
+    links_parquet_file: str = typer.Argument(
+        help=(
+            "Path to a parquet file with 'paper_doi', 'alternate_dois' (a list of strings) "
+            "and 'github_link' columns, one row per paper-repository pair."
+        ),
+    ),
+    dataset_source_name: str = typer.Argument(
+        help=(
+            "The dataset source to store the pairs under, for example 'armm-inferred-pmc'. "
+            "The RS-Graph version is added to the end."
+        ),
+    ),
+    database_path: str | None = typer.Argument(
+        None,
+        help="Path to the SQLite database file to use. Not needed with --dry-run.",
+    ),
+    batch_size: int = 500,
+    article_repository_matching_batch_size: int = 32,
+    gpu_workers: int = 1,
+    use_coiled: bool = False,
+    coiled_region: str = "us-west-2",
+    github_tokens_file: str = DEFAULT_GITHUB_TOKENS_FILE,
+    open_alex_tokens_file: str = DEFAULT_OPEN_ALEX_TOKENS_FILE,
+    results_dir: Path = RESULTS_DIR,
+    dry_run: bool = False,
+) -> None:
+    """
+    Ingest the paper-repository pairs the ARMM says match.
+
+    Reads a parquet file of paper DOIs and GitHub links, looks up what the ARMM needs, skips
+    pairs already in the database, scores the rest with the ARMM, stores every match with its
+    confidence, and runs the author-developer matching on what was stored.
+    """
+    if dry_run:
+        # No database means every database check and write is skipped
+        database_path = None
+    elif database_path is None:
+        raise typer.BadParameter("give a database_path, or pass --dry-run to run without one")
+
+    # Install graceful shutdown handler
+    signal.signal(signal.SIGINT, _handle_sigint)
+
+    # Load environment variables
+    load_dotenv()
+
+    # Get open alex tokens
+    open_alex_tokens = _load_open_alex_tokens(open_alex_tokens_file)
+
+    # Get semantic scholar API key
+    try:
+        semantic_scholar_api_key = os.environ["SEMANTIC_SCHOLAR_API_KEY"]
+    except KeyError as e:
+        raise KeyError("Please set the SEMANTIC_SCHOLAR_API_KEY environment variable.") from e
+
+    # Ignore prefect task introspection warnings
+    os.environ["PREFECT_TASK_INTROSPECTION_WARN_THRESHOLD"] = "0"
+
+    # Get an infinite cycle of github tokens
+    cycled_github_tokens = GitHubTokensCycler(gh_tokens_file=github_tokens_file)
+
+    # A dry run keeps its results apart, so a real run later starts clean
+    versioned_source_name = f"{dataset_source_name}-v{rs_graph_version}"
+    results_folder = results_dir / versioned_source_name
+    if dry_run:
+        results_folder = results_folder / DRY_RUN_FOLDER_NAME
+    processed_rows_file = results_folder / PROCESSED_ROWS_FILE_NAME
+
+    # Print dataset and coiled status
+    print("-" * 80)
+    print("Pipeline Options:")
+    print(f"Links Parquet File: {links_parquet_file}")
+    print(f"Dataset Source Name: {versioned_source_name}")
+    print(f"Database Path: {database_path}")
+    print(f"Dry Run: {dry_run}")
+    print(f"Results Folder: {results_folder}")
+    print(f"Use Coiled: {use_coiled}")
+    print(f"Coiled Region: {coiled_region}")
+    print(f"GPU Workers: {gpu_workers}")
+    print(f"GitHub Token Count: {len(cycled_github_tokens)}")
+    print(f"Open Alex Token Count: {len(open_alex_tokens)}")
+    print("-" * 80)
+
+    # Read the links and skip the rows a prior run of this source already processed
+    links_df = pl.read_parquet(links_parquet_file).select(
+        "paper_doi", "alternate_dois", "github_link"
+    )
+    print(f"Found {len(links_df)} rows in parquet file.")
+    if processed_rows_file.exists():
+        processed_df = pl.read_parquet(processed_rows_file)
+        links_df = links_df.join(processed_df, on=["paper_doi", "github_link"], how="anti")
+        print(f"Skipped already-processed rows (from cache: {processed_rows_file}).")
+
+    # Iter over rows in batches
+    row_batches = list(itertools.batched(links_df.to_dicts(), batch_size))
+    print(f"Processing {len(links_df)} rows in {len(row_batches)} batches...")
+    # Shut this run's Coiled clusters down however the loop ends
+    try:
+        for batch_index, row_batch in enumerate(tqdm(row_batches, desc="Row Batches")):
+            batch_counts: dict[str, int] | None = {}
+
+            try:
+                # Start the flow
+                batch_counts = _armm_inferred_source_flow(
+                    rows=list(row_batch),
+                    dataset_source_name=versioned_source_name,
+                    results_folder=results_folder,
+                    article_repository_matching_batch_size=article_repository_matching_batch_size,
+                    gpu_workers=gpu_workers,
+                    database_path=database_path,
+                    use_coiled=use_coiled,
+                    coiled_region=coiled_region,
+                    cycled_github_tokens=cycled_github_tokens,
+                    open_alex_tokens=open_alex_tokens,
+                    semantic_scholar_api_key=semantic_scholar_api_key,
+                )
+                print(f"Batch {batch_index} counts: {batch_counts}")
+
+            except Exception as e:
+                print(f"Something went wrong processing row batch {batch_index}.")
+                print("Error:", str(e))
+                print(traceback.format_exc())
+
+            finally:
+                # Record the batch as processed, even after an error, unless it stopped early
+                if batch_counts is not None:
+                    _append_rows_to_parquet(
+                        [
+                            {"paper_doi": row["paper_doi"], "github_link": row["github_link"]}
+                            for row in row_batch
+                        ],
+                        processed_rows_file,
+                    )
+
+            time.sleep(1)
+
+            if _shutdown_requested.is_set():
+                print("Shutdown requested — exiting after completing current batch.")
+                break
+    finally:
+        _close_coiled_clusters()
+
+
+###############################################################################
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    app()

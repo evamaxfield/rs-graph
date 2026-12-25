@@ -10,6 +10,7 @@ Outputs and run scripts live in research/rs-graph-eartharxiv/.
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import time
@@ -133,10 +134,12 @@ def published_dois(
 SOURCE = extract.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-eartharxiv",
-    article_url="https://eartharxiv.org/repository/view/{article_id}/",
     list_articles=list_articles,
     fetch=fetch,
     read=read,
     workers=4,
     published_dois=published_dois,
 )
+
+# Writes this source's GitHub links to a parquet (see `extract.extract_github_links`)
+extract_github_links = functools.partial(extract.extract_github_links, SOURCE)

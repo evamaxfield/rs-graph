@@ -2,7 +2,7 @@
 
 Cleaning a URL down to `owner/repo` is done by `rs_graph.utils.code_host_parsing`, which is
 too heavy to import on the fetch instance (it pulls in pandas, sqlmodel and sci-soft-models).
-So the instance only finds raw URLs here, and the Mac cleans them in `enrich.py`.
+So the instance only finds raw URLs here, and `extract.reclean_links` cleans them.
 """
 
 from __future__ import annotations

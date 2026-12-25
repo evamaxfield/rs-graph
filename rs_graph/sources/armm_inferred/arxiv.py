@@ -10,6 +10,7 @@ in research/rs-graph-arxiv/.
 
 from __future__ import annotations
 
+import functools
 import re
 import tarfile
 import time
@@ -205,7 +206,6 @@ def published_dois(
 SOURCE = extract.Source(
     name=SOURCE_NAME,
     data_folder="rs-graph-arxiv",
-    article_url="https://arxiv.org/abs/{article_id}",
     list_articles=list_articles,
     read_in_bulk=read_in_bulk,
     workers=1,
@@ -214,3 +214,6 @@ SOURCE = extract.Source(
     chunk_size=1,
     reads_from_s3=True,
 )
+
+# Writes this source's GitHub links to a parquet (see `extract.extract_github_links`)
+extract_github_links = functools.partial(extract.extract_github_links, SOURCE)

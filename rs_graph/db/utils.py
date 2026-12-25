@@ -653,50 +653,39 @@ def check_repository_link_quality_in_db(
         return "has_only_poor_links"
 
 
+def _all_dois_of_pair(pair: types.ExpandedRepositoryDocumentPair) -> list[str]:
+    """Return every normalized DOI the pair is known by: given, alternate and resolved ones."""
+    dois = [pair.paper_doi, *(pair.paper_alternate_dois or [])]
+    if pair.open_alex_results is not None:
+        dois.append(pair.open_alex_results.document_model.doi)
+        dois.extend(pair.open_alex_results.document_alternate_dois)
+
+    # Deduplicate, keeping order
+    return list(dict.fromkeys(normalize_doi(doi) for doi in dois))
+
+
 def check_pair_exists(
     pair: types.ExpandedRepositoryDocumentPair,
     database_path: str,
 ) -> bool:
+    """
+    Check whether the database already links the pair's document and repository.
+
+    The document may be stored under any of the pair's DOIs, as its primary or an alternate DOI.
+    """
     # Get the engine
     engine = get_engine(database_path=database_path)
 
     # Check we have already processed to repo parts
     assert pair.repo_parts is not None
-    normalized_doi = normalize_doi(pair.paper_doi)
+    dois = _all_dois_of_pair(pair)
+
+    # The Repository model lowercases owner and name on creation, so match that here
+    repo_owner = pair.repo_parts.owner.lower()
+    repo_name = pair.repo_parts.name.lower()
 
     # Create a session
     with Session(engine) as session:
-        # Five statements
-        # One to check and get the document
-        # One to check for backup alternate dois
-        # One to get the repo host id
-        # One to check and get the repository
-        # And a last to check and get the link
-
-        # Document
-        document_stmt = select(db_models.Document).where(
-            db_models.Document.doi == normalized_doi
-        )
-        document_model = session.exec(document_stmt).first()
-
-        # Check for document alternate doi
-        if document_model is None:
-            document_stmt = select(db_models.DocumentAlternateDOI).where(
-                db_models.DocumentAlternateDOI.doi == normalized_doi
-            )
-            document_alternate_doi_model = session.exec(document_stmt).first()
-
-            # Fast fail
-            if document_alternate_doi_model is None:
-                return False
-
-            # Else get updated document model
-            else:
-                document_stmt = select(db_models.Document).where(
-                    db_models.Document.id == document_alternate_doi_model.document_id
-                )
-                document_model = session.exec(document_stmt).first()
-
         # Code Host
         code_host_stmt = select(db_models.CodeHost).where(
             db_models.CodeHost.name == pair.repo_parts.host
@@ -710,8 +699,8 @@ def check_pair_exists(
         # Repository
         repository_stmt = select(db_models.Repository).where(
             db_models.Repository.code_host_id == code_host_model.id,
-            db_models.Repository.owner == pair.repo_parts.owner,
-            db_models.Repository.name == pair.repo_parts.name,
+            db_models.Repository.owner == repo_owner,
+            db_models.Repository.name == repo_name,
         )
         repository_model = session.exec(repository_stmt).first()
 
@@ -719,14 +708,23 @@ def check_pair_exists(
         if repository_model is None:
             return False
 
-        # Fast fail if document not found
-        if document_model is None:
-            return False
-
-        # Link
+        # Link to a document known under any of the DOIs (primary or alternate)
+        document_ids_by_primary_doi = select(db_models.Document.id).where(
+            col(db_models.Document.doi).in_(dois)
+        )
+        document_ids_by_alternate_doi = select(
+            db_models.DocumentAlternateDOI.document_id
+        ).where(col(db_models.DocumentAlternateDOI.doi).in_(dois))
         link_stmt = select(db_models.DocumentRepositoryLink).where(
-            db_models.DocumentRepositoryLink.document_id == document_model.id,
             db_models.DocumentRepositoryLink.repository_id == repository_model.id,
+            or_(
+                col(db_models.DocumentRepositoryLink.document_id).in_(
+                    document_ids_by_primary_doi
+                ),
+                col(db_models.DocumentRepositoryLink.document_id).in_(
+                    document_ids_by_alternate_doi
+                ),
+            ),
         )
         link_model = session.exec(link_stmt).first()
 
