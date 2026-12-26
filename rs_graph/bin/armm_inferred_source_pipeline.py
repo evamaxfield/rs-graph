@@ -254,8 +254,8 @@ def _complete_matched_repository(
     pair: types.ExpandedRepositoryDocumentPair,
     github_api_key: str,
 ) -> types.GitHubResultModels | types.ErrorResult:
-    """Add the languages, contributors and files to a matched repository's GitHub results."""
-    assert pair.repo_parts is not None
+    """Add the languages, contributors and files to a repository freshly fetched from GitHub."""
+    assert pair.repo_parts is not None and pair.github_results is not None
     return github.process_github_repo(
         source=pair.source,
         repo_parts=pair.repo_parts,
@@ -265,10 +265,99 @@ def _complete_matched_repository(
         fetch_repo_languages=True,
         fetch_repo_readme=False,
         fetch_repo_contributors=True,
+        # Logins only; the batch looks each unique person up once (see below)
+        fetch_contributor_profiles=False,
         fetch_repo_commits_count=False,
         fetch_repo_files=True,
         existing_github_results=pair.github_results,
     )
+
+
+def _look_up_contributor_profile(
+    login: str,
+    source: str,
+    github_api_key: str,
+) -> github.RepoContributorInfoSimple | types.ErrorResult:
+    """Get one contributor's name and email from their GitHub profile."""
+    try:
+        return github._get_user_info_from_login(login=login, github_api_key=github_api_key)
+
+    except Exception as e:
+        return types.ErrorResult(
+            source=source,
+            step="contributor-profile-lookup",
+            identifier=login,
+            error=str(e),
+            traceback=traceback.format_exc(),
+        )
+
+
+def _fill_contributor_profiles(
+    repositories: dict[str, types.GitHubResultModels],
+    look_up_profile_task: Any,
+    cycled_github_tokens: GitHubTokensCycler,
+    source: str,
+    database_path: str | None,
+) -> dict[str, int]:
+    """Give every contributor of the repositories a name and email; return the counts.
+
+    Each unique login is looked up at most once, and not at all if the database already holds
+    that developer account. A contributor whose lookup fails is dropped from their repositories.
+    """
+    # One login per person (GitHub ignores case), with the first casing seen
+    logins: dict[str, str] = {}
+    for repository in repositories.values():
+        for detail in repository.repository_contributor_details or []:
+            username = detail.developer_account_model.username
+            logins.setdefault(username.lower(), username)
+
+    # Developer accounts already in the database need no lookup (a dry run has none)
+    profiles: dict[str, tuple[str | None, str | None]] = {}
+    if database_path is not None and logins:
+        code_host_name = next(iter(repositories.values())).code_host_model.name
+        profiles = db_utils.get_stored_developer_profiles(
+            code_host=code_host_name, usernames=list(logins), database_path=database_path
+        )
+    to_look_up = {key: login for key, login in logins.items() if key not in profiles}
+
+    print(f"Looking up {len(to_look_up)} contributor profiles on GitHub...")
+    profile_futures = look_up_profile_task.map(
+        login=list(to_look_up.values()),
+        source=unmapped(source),
+        github_api_key=[next(cycled_github_tokens) for _ in to_look_up],
+    )
+    profiles.update(
+        {
+            key: (profile.name, profile.email)
+            for key, profile in _gather_results(
+                list(to_look_up), profile_futures, "contributor profile lookup"
+            ).items()
+        }
+    )
+
+    # Rebuild each account so the name and email are normalized like any new account
+    for repository in repositories.values():
+        repository.repository_contributor_details = [
+            types.RepositoryContributorDetails(
+                developer_account_model=db_models.DeveloperAccount(
+                    code_host_id=detail.developer_account_model.code_host_id,
+                    username=detail.developer_account_model.username,
+                    name=profiles[detail.developer_account_model.username.lower()][0],
+                    email=profiles[detail.developer_account_model.username.lower()][1],
+                ),
+                repository_contributor_model=detail.repository_contributor_model,
+            )
+            for detail in repository.repository_contributor_details or []
+            if detail.developer_account_model.username.lower() in profiles
+        ]
+
+    return {
+        "contributor_logins": len(logins),
+        "contributors_known": len(logins) - len(to_look_up),
+        "contributors_looked_up": len(to_look_up),
+        "contributors_failed": len(to_look_up)
+        - len([key for key in to_look_up if key in profiles]),
+    }
 
 
 ###############################################################################
@@ -337,6 +426,11 @@ def _armm_inferred_source_flow(  # noqa: C901
         coiled_func_name="github_cluster",
         coiled_kwargs=github_cluster_kwargs,
     )
+    look_up_profile_task = _wrap_func_with_coiled_prefect_task(
+        _look_up_contributor_profile,
+        coiled_func_name="github_cluster",
+        coiled_kwargs=github_cluster_kwargs,
+    )
     match_devs_and_researchers_task = _wrap_func_with_coiled_prefect_task(
         entity_matching.match_devs_and_researchers,
         coiled_func_name="gpu_cluster",
@@ -374,6 +468,19 @@ def _armm_inferred_source_flow(  # noqa: C901
     unique_repo_parts = {
         _typed_repository_key(pair): pair.repo_parts for pair in pairs if pair.repo_parts
     }
+
+    # Repositories already stored (earlier batch, run or source) are rebuilt, not fetched
+    stored_repositories: dict[str, types.GitHubResultModels] = {}
+    if database_path is not None and unique_repo_parts:
+        stored_repositories = db_utils.get_stored_repositories(
+            code_host=next(iter(unique_repo_parts.values())).host,
+            repositories=list(unique_repo_parts.values()),
+            database_path=database_path,
+        )
+    # Stored repositories are used as stored (README included); only new ones are fetched
+    repos_to_look_up = {
+        key: parts for key, parts in unique_repo_parts.items() if key not in stored_repositories
+    }
     print(f"Looking up {len(paper_alternate_dois)} papers in OpenAlex...")
     paper_futures = look_up_paper_task.map(
         paper_doi=list(paper_alternate_dois),
@@ -382,20 +489,24 @@ def _armm_inferred_source_flow(  # noqa: C901
         open_alex_token=[next(cycled_open_alex_tokens) for _ in paper_alternate_dois],
         semantic_scholar_api_key=unmapped(semantic_scholar_api_key),
     )
-    print(f"Looking up {len(unique_repo_parts)} repositories on GitHub...")
+    print(
+        f"Looking up {len(repos_to_look_up)} repositories on GitHub "
+        f"({len(stored_repositories)} more rebuilt from the database)..."
+    )
     repository_futures = look_up_repository_task.map(
-        repo_parts=list(unique_repo_parts.values()),
+        repo_parts=list(repos_to_look_up.values()),
         source=unmapped(dataset_source_name),
-        github_api_key=[next(cycled_github_tokens) for _ in unique_repo_parts],
+        github_api_key=[next(cycled_github_tokens) for _ in repos_to_look_up],
     )
 
     # Step 4: join the results back onto the pairs
+    looked_up_repositories = _gather_results(
+        list(repos_to_look_up), repository_futures, "repository lookup"
+    )
     pairs = _attach_results(
         pairs,
         papers=_gather_results(list(paper_alternate_dois), paper_futures, "paper lookup"),
-        repositories=_gather_results(
-            list(unique_repo_parts), repository_futures, "repository lookup"
-        ),
+        repositories={**stored_repositories, **looked_up_repositories},
     )
 
     if _shutdown_requested.is_set():
@@ -472,7 +583,13 @@ def _armm_inferred_source_flow(  # noqa: C901
 
     # Step 7: stage-two lookups for matches only, once per unique paper and repository
     papers_to_complete = {pair.paper_doi: pair for pair in matched_pairs}
-    repositories_to_complete = {_typed_repository_key(pair): pair for pair in matched_pairs}
+    all_matched_repositories = {_typed_repository_key(pair): pair for pair in matched_pairs}
+    # Repositories rebuilt from the database keep their stored details; fresh ones get a call
+    repositories_to_complete = {
+        key: pair
+        for key, pair in all_matched_repositories.items()
+        if key not in stored_repositories
+    }
     print(f"Getting authors and grants for {len(papers_to_complete)} matched papers...")
     completed_paper_futures = complete_paper_task.map(
         paper_pair=list(papers_to_complete.values()),
@@ -481,22 +598,37 @@ def _armm_inferred_source_flow(  # noqa: C901
     )
     print(
         f"Getting languages, contributors and files for "
-        f"{len(repositories_to_complete)} matched repositories..."
+        f"{len(repositories_to_complete)} of {len(all_matched_repositories)} matched "
+        f"repositories (the rest use their stored details)..."
     )
     completed_repository_futures = complete_repository_task.map(
         pair=list(repositories_to_complete.values()),
         github_api_key=[next(cycled_github_tokens) for _ in repositories_to_complete],
+    )
+    completed_repositories = _gather_results(
+        list(repositories_to_complete),
+        completed_repository_futures,
+        "matched repository lookup",
+    )
+    # Matched repositories rebuilt from the database keep their stored results as they are
+    for key, pair in all_matched_repositories.items():
+        if key not in repositories_to_complete and pair.github_results is not None:
+            completed_repositories[key] = pair.github_results
+
+    # Look up each unique contributor once for the whole batch and fill in their details
+    contributor_counts = _fill_contributor_profiles(
+        completed_repositories,
+        look_up_profile_task=look_up_profile_task,
+        cycled_github_tokens=cycled_github_tokens,
+        source=dataset_source_name,
+        database_path=database_path,
     )
     ready_for_storage = _attach_results(
         matched_pairs,
         papers=_gather_results(
             list(papers_to_complete), completed_paper_futures, "matched paper lookup"
         ),
-        repositories=_gather_results(
-            list(repositories_to_complete),
-            completed_repository_futures,
-            "matched repository lookup",
-        ),
+        repositories=completed_repositories,
     )
 
     # Check for graceful shutdown before the results and storage are written
@@ -518,6 +650,10 @@ def _armm_inferred_source_flow(  # noqa: C901
         "scored": len(scored),
         "matches": len(matched_pairs),
         "completed": len(ready_for_storage),
+        "repositories_reused_from_database": len(stored_repositories),
+        "repositories_stage_two_skipped": len(all_matched_repositories)
+        - len(repositories_to_complete),
+        **contributor_counts,
         "stored": 0,
     }
     if database_path is None:

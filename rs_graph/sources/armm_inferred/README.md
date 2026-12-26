@@ -67,14 +67,22 @@ once in each), the flow does:
    alternate DOI (`db_utils.filter_stored_pairs`). Pairs already held cost no API calls.
 3. Stage-one lookups, once per unique paper (OpenAlex, with Semantic Scholar DOI resolution
    falling back to the alternate DOIs) and once per unique repository (GitHub metadata, README,
-   commit count), on the `open_alex_cluster` and `github_cluster` at the same time.
+   commit count), on the `open_alex_cluster` and `github_cluster` at the same time. A repository
+   already in the database (from any earlier batch, run or source) is rebuilt from it instead
+   (`db_utils.get_stored_repositories`) and used as stored, README and commit count included,
+   with no GitHub call. A dry run has no database, so
+   everything comes from GitHub. Non-matches and 404s are never stored, so they are looked up
+   again when they recur.
 4. Join the results onto the pairs and summarize errors. A paper's alternate DOIs are every
    other DOI it is known by (its first row's alternates, Semantic Scholar's resolved DOI and
    the one OpenAlex lacked), never the stored DOI itself.
 5. Second database check with the resolved DOI, then drop duplicate (DOI, repository) pairs.
 6. Score every pair with the ARMM on the `gpu_cluster` (`entity_matching.predict_article_repository_pairs`).
 7. Stage-two lookups for matches only: authors, institutions and grants; repository languages,
-   contributors and files.
+   contributor logins and files, for repositories fetched fresh from GitHub this run only. A
+   repository rebuilt from the database keeps its stored languages, contributors and files, even
+   empty ones, and gets no call. Then one profile lookup per unique contributor login in the
+   batch, skipping developer accounts the database already holds.
 8. Store each match with its confidence (`db_utils.store_full_details`).
 9. Match developers and researchers (the ADAMM) and store the links.
 10. Record the batch's rows in the processed-rows cache, so a rerun skips them. A batch is

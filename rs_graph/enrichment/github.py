@@ -117,6 +117,7 @@ def get_repo_contributors(
     repo_parts: types.RepoParts | None,
     github_api_key: str | None = None,
     top_n: int = 30,
+    fetch_user_profiles: bool = True,
 ) -> list[RepoContributorInfo]:
     # Setup API
     api = _setup_gh_api(github_api_key)
@@ -131,6 +132,15 @@ def get_repo_contributors(
 
     # Sleep to avoid API limits
     time.sleep(GITHUB_API_SLEEP_SECONDS)
+
+    # Logins only: the caller looks the profiles up itself (name and email stay None)
+    if not fetch_user_profiles:
+        return [
+            RepoContributorInfo(
+                repo_parts=repo_parts, username=contrib["login"], name=None, email=None
+            )
+            for contrib in contributors
+        ]
 
     # Get user infos
     _get_user_partial = partial(
@@ -164,6 +174,7 @@ def process_github_repo(  # noqa: C901
     fetch_repo_languages: bool = True,
     fetch_repo_readme: bool = True,
     fetch_repo_contributors: bool = True,
+    fetch_contributor_profiles: bool = True,
     fetch_repo_commits_count: bool = True,
     fetch_repo_files: bool = True,
     existing_repo_data: dict | None = None,
@@ -258,6 +269,7 @@ def process_github_repo(  # noqa: C901
                 repo_parts=repo_parts,
                 github_api_key=github_api_key,
                 top_n=top_n,
+                fetch_user_profiles=fetch_contributor_profiles,
             )
         else:
             repo_contributors = None

@@ -990,6 +990,154 @@ def check_repository_in_db(
     return repository_found
 
 
+def get_stored_developer_profiles(
+    code_host: str,
+    usernames: list[str],
+    database_path: str,
+) -> dict[str, tuple[str | None, str | None]]:
+    """Return (name, email) by lowercased username for the developer accounts already stored."""
+    engine = get_engine(database_path=database_path)
+    profiles: dict[str, tuple[str | None, str | None]] = {}
+    with Session(engine) as session:
+        code_host_stmt = select(db_models.CodeHost).where(
+            db_models.CodeHost.name == code_host.lower().strip()
+        )
+        code_host_model = session.exec(code_host_stmt).first()
+        if code_host_model is None:
+            return profiles
+
+        # Query in chunks to stay under SQLite's limit on query variables
+        lowered = [username.lower().strip() for username in usernames]
+        for start in range(0, len(lowered), 500):
+            account_stmt = select(db_models.DeveloperAccount).where(
+                db_models.DeveloperAccount.code_host_id == code_host_model.id,
+                col(db_models.DeveloperAccount.username).in_(lowered[start : start + 500]),
+            )
+            for account in session.exec(account_stmt):
+                profiles[account.username] = (account.name, account.email)
+
+    return profiles
+
+
+def _unsaved_copy[ModelT: SQLModel](model: ModelT) -> ModelT:
+    """Return a new model with the same values but no id, timestamps or foreign keys.
+
+    `store_full_details` fills in the foreign keys and then finds the stored row by its unique
+    columns, so the copy is only used if the row is somehow missing.
+    """
+    data = model.model_dump(exclude={"id", "created_datetime", "updated_datetime"})
+    for foreign_key in ("code_host_id", "repository_id", "developer_account_id"):
+        if foreign_key in data:
+            data[foreign_key] = None
+
+    return type(model)(**data)
+
+
+def get_stored_repositories(
+    code_host: str,
+    repositories: list[types.RepoParts],
+    database_path: str,
+) -> dict[str, types.GitHubResultModels]:
+    """
+    Rebuild the GitHub results of the repositories already stored, by lowercased `owner/name`.
+
+    The models are new and unsaved, so `store_full_details` finds the stored rows as it does
+    for fresh API results. A part the database lacks (no README, languages, contributors or
+    files) is None, the same as when the API call for it was never made.
+    """
+    engine = get_engine(database_path=database_path)
+    results: dict[str, types.GitHubResultModels] = {}
+    wanted = {f"{repo.owner}/{repo.name}".lower() for repo in repositories}
+    owners = sorted({repo.owner.lower() for repo in repositories})
+    with Session(engine) as session:
+        code_host_stmt = select(db_models.CodeHost).where(
+            db_models.CodeHost.name == code_host.lower().strip()
+        )
+        code_host_model = session.exec(code_host_stmt).first()
+        if code_host_model is None:
+            return results
+
+        # Query in chunks to stay under SQLite's limit on query variables
+        stored: list[db_models.Repository] = []
+        for start in range(0, len(owners), 500):
+            repository_stmt = select(db_models.Repository).where(
+                db_models.Repository.code_host_id == code_host_model.id,
+                col(db_models.Repository.owner).in_(owners[start : start + 500]),
+            )
+            # The owner query can return an owner's other repositories, so keep the wanted ones
+            stored.extend(
+                repository
+                for repository in session.exec(repository_stmt)
+                if f"{repository.owner}/{repository.name}" in wanted
+            )
+
+        stored_by_id = {repository.id: repository for repository in stored}
+        readmes: dict[int, db_models.RepositoryReadme] = {}
+        languages: dict[int, list[db_models.RepositoryLanguage]] = {}
+        files: dict[int, list[db_models.RepositoryFile]] = {}
+        contributors: dict[int, list[types.RepositoryContributorDetails]] = {}
+        repository_ids = [repository_id for repository_id in stored_by_id if repository_id]
+        for start in range(0, len(repository_ids), 500):
+            ids = repository_ids[start : start + 500]
+            for readme in session.exec(
+                select(db_models.RepositoryReadme).where(
+                    col(db_models.RepositoryReadme.repository_id).in_(ids)
+                )
+            ):
+                assert readme.repository_id is not None
+                readmes[readme.repository_id] = readme
+            for language in session.exec(
+                select(db_models.RepositoryLanguage).where(
+                    col(db_models.RepositoryLanguage.repository_id).in_(ids)
+                )
+            ):
+                assert language.repository_id is not None
+                languages.setdefault(language.repository_id, []).append(language)
+            for repository_file in session.exec(
+                select(db_models.RepositoryFile).where(
+                    col(db_models.RepositoryFile.repository_id).in_(ids)
+                )
+            ):
+                assert repository_file.repository_id is not None
+                files.setdefault(repository_file.repository_id, []).append(repository_file)
+            contributor_stmt = select(
+                db_models.RepositoryContributor, db_models.DeveloperAccount
+            ).where(
+                col(db_models.RepositoryContributor.repository_id).in_(ids),
+                db_models.DeveloperAccount.id
+                == db_models.RepositoryContributor.developer_account_id,
+            )
+            for contributor, account in session.exec(contributor_stmt):
+                assert contributor.repository_id is not None
+                contributors.setdefault(contributor.repository_id, []).append(
+                    types.RepositoryContributorDetails(
+                        developer_account_model=_unsaved_copy(account),
+                        repository_contributor_model=_unsaved_copy(contributor),
+                    )
+                )
+
+        for repository_id, repository in stored_by_id.items():
+            assert repository_id is not None
+            readme = readmes.get(repository_id)
+            results[f"{repository.owner}/{repository.name}"] = types.GitHubResultModels(
+                code_host_model=db_models.CodeHost(name=code_host_model.name),
+                repository_model=_unsaved_copy(repository),
+                repository_readme_model=_unsaved_copy(readme) if readme else None,
+                repository_language_models=[
+                    _unsaved_copy(language) for language in languages.get(repository_id, [])
+                ]
+                or None,
+                repository_contributor_details=contributors.get(repository_id) or None,
+                repository_file_models=[
+                    _unsaved_copy(repository_file)
+                    for repository_file in files.get(repository_id, [])
+                ]
+                or None,
+            )
+
+    return results
+
+
 def update_researcher_developer_account_link_with_new_process_dt(
     link_id: int,
     database_path: str,
