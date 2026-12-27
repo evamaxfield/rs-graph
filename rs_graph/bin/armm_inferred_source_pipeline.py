@@ -20,6 +20,7 @@ import signal
 import time
 import traceback
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -66,6 +67,7 @@ DRY_RUN_FOLDER_NAME = "dry-run"
 PREDICTIONS_FILE_NAME = "predictions.parquet"
 NON_MATCH_PREDICTIONS_FILE_NAME = "non-match-predictions.parquet"
 PROCESSED_ROWS_FILE_NAME = "processed-rows.parquet"
+WARM_UP_TIMEOUT_SECONDS = 1800
 
 ###############################################################################
 # Helpers shared by the steps
@@ -154,8 +156,57 @@ def _prep_pair_for_matching(
 # Stage one: what the ARMM needs (run on the OpenAlex and GitHub clusters)
 
 
+def _resolve_paper_doi(
+    paper_doi: str,
+    source: str,
+    semantic_scholar_api_key: str,
+) -> str | types.ErrorResult:
+    """Get the DOI Semantic Scholar resolves a paper to (its published version, if any)."""
+    try:
+        return article.get_updated_doi_from_semantic_scholar(
+            doi=paper_doi,
+            semantic_scholar_api_key=semantic_scholar_api_key,
+        )
+
+    except Exception as e:
+        return types.ErrorResult(
+            source=source,
+            step="semantic-scholar-doi-resolution",
+            identifier=paper_doi,
+            error=str(e),
+            traceback=traceback.format_exc(),
+        )
+
+
+def _resolve_paper_dois_in_batches(
+    paper_dois: list[str],
+    semantic_scholar_api_key: str,
+) -> dict[str, str] | None:
+    """Resolve DOIs with one Semantic Scholar batch request per 500 papers.
+
+    Per-paper requests in parallel hit the rate limit. Returns None if a batch request fails,
+    so the caller can fall back to resolving papers one by one.
+    """
+    try:
+        external_ids = article.get_semantic_scholar_papers_batch(
+            [article.semantic_scholar_paper_id(doi) for doi in paper_dois],
+            api_key=semantic_scholar_api_key,
+            raise_on_error=True,
+        )
+    except Exception as e:
+        print(f"Semantic Scholar batch request failed ({e}); resolving one by one...")
+        return None
+
+    # A paper Semantic Scholar lacks, or that has no DOI there, keeps its own DOI
+    return {
+        doi: (ids or {}).get("DOI", article.normalize_doi(doi))
+        for doi, ids in zip(paper_dois, external_ids, strict=True)
+    }
+
+
 def _look_up_paper_for_matching(
     paper_doi: str,
+    resolved_paper_doi: str,
     alternate_dois: list[str],
     source: str,
     open_alex_token: str,
@@ -163,13 +214,14 @@ def _look_up_paper_for_matching(
 ) -> types.ExpandedRepositoryDocumentPair | types.ErrorResult:
     """Get a paper's OpenAlex work and the details the ARMM reads (no authors or grants yet)."""
     try:
-        # Resolve the DOI, falling back to the alternate DOIs when OpenAlex lacks the primary
+        # The DOI is already resolved; fall back to the other DOIs when OpenAlex lacks it
         resolved_doi, resolved_alternate_dois, pyalex_work = (
             article.resolve_doi_and_get_open_alex_work(
-                paper_doi=paper_doi,
+                paper_doi=resolved_paper_doi,
                 open_alex_token=open_alex_token,
                 semantic_scholar_api_key=semantic_scholar_api_key,
-                fallback_dois=alternate_dois,
+                skip_semantic_scholar=True,
+                fallback_dois=[paper_doi, *alternate_dois],
             )
         )
     except Exception as e:
@@ -361,6 +413,80 @@ def _fill_contributor_profiles(
 
 
 ###############################################################################
+# Clusters
+
+
+def _get_cluster_kwargs(
+    n_github_tokens: int,
+    n_open_alex_tokens: int,
+    gpu_workers: int,
+    use_coiled: bool,
+    coiled_region: str,
+) -> tuple[dict, dict, dict]:
+    """Return the OpenAlex, GitHub and GPU cluster settings, as in the snowball pipeline."""
+    return (
+        _get_small_cpu_api_cluster(
+            n_workers=n_open_alex_tokens, use_coiled=use_coiled, coiled_region=coiled_region
+        ),
+        _get_small_cpu_api_cluster(
+            n_workers=n_github_tokens, use_coiled=use_coiled, coiled_region=coiled_region
+        ),
+        _get_basic_gpu_cluster_config(
+            use_coiled=use_coiled, coiled_region=coiled_region, n_workers=gpu_workers
+        ),
+    )
+
+
+def _get_gpu_environ() -> dict[str, str]:
+    """Return the Hugging Face tokens the GPU workers need to download the models."""
+    return {
+        "HF_TOKEN": os.environ["HF_TOKEN"],
+        "HF_AUTH_TOKEN": os.environ["HF_AUTH_TOKEN"],
+    }
+
+
+def _no_op() -> None:
+    """Do nothing; calling it on a cluster only makes the cluster start."""
+
+
+def _warm_up_clusters(
+    n_github_tokens: int,
+    n_open_alex_tokens: int,
+    gpu_workers: int,
+    coiled_region: str,
+) -> None:
+    """Start the OpenAlex, GitHub and GPU clusters at the same time.
+
+    The batches then find them running, because functions with the same name share a cluster.
+    """
+    open_alex_kwargs, github_kwargs, gpu_kwargs = _get_cluster_kwargs(
+        n_github_tokens,
+        n_open_alex_tokens,
+        gpu_workers,
+        use_coiled=True,
+        coiled_region=coiled_region,
+    )
+    warm_up_tasks = [
+        _wrap_func_with_coiled_prefect_task(
+            _no_op,
+            coiled_func_name=name,
+            coiled_kwargs=kwargs,
+            environ=environ,
+            warmup_timeout_seconds=WARM_UP_TIMEOUT_SECONDS,
+        )[0]
+        for name, kwargs, environ in [
+            ("open_alex_cluster", open_alex_kwargs, None),
+            ("github_cluster", github_kwargs, None),
+            ("gpu_cluster", gpu_kwargs, _get_gpu_environ()),
+        ]
+    ]
+    print("Starting the OpenAlex, GitHub and GPU clusters...")
+    with ThreadPoolExecutor(max_workers=len(warm_up_tasks)) as executor:
+        for future in [executor.submit(warm_up_task) for warm_up_task in warm_up_tasks]:
+            future.result()
+
+
+###############################################################################
 # One batch
 
 
@@ -388,14 +514,13 @@ def _armm_inferred_source_flow(  # noqa: C901
     n_open_alex_tokens = len(open_alex_tokens)
 
     # Preconstruct all wrapped tasks, on the same clusters as the snowball sampling pipeline
-    open_alex_cluster_kwargs = _get_small_cpu_api_cluster(
-        n_workers=n_open_alex_tokens, use_coiled=use_coiled, coiled_region=coiled_region
+    open_alex_cluster_kwargs, github_cluster_kwargs, gpu_cluster_kwargs = _get_cluster_kwargs(
+        n_github_tokens, n_open_alex_tokens, gpu_workers, use_coiled, coiled_region
     )
-    github_cluster_kwargs = _get_small_cpu_api_cluster(
-        n_workers=n_github_tokens, use_coiled=use_coiled, coiled_region=coiled_region
-    )
-    gpu_cluster_kwargs = _get_basic_gpu_cluster_config(
-        use_coiled=use_coiled, coiled_region=coiled_region, n_workers=gpu_workers
+    resolve_doi_task = _wrap_func_with_coiled_prefect_task(
+        _resolve_paper_doi,
+        coiled_func_name="open_alex_cluster",
+        coiled_kwargs=open_alex_cluster_kwargs,
     )
     look_up_paper_task = _wrap_func_with_coiled_prefect_task(
         _look_up_paper_for_matching,
@@ -411,10 +536,7 @@ def _armm_inferred_source_flow(  # noqa: C901
         entity_matching.predict_article_repository_pairs,
         coiled_func_name="gpu_cluster",
         coiled_kwargs=gpu_cluster_kwargs,
-        environ={
-            "HF_TOKEN": os.environ["HF_TOKEN"],
-            "HF_AUTH_TOKEN": os.environ["HF_AUTH_TOKEN"],
-        },
+        environ=_get_gpu_environ(),
     )
     complete_paper_task = _wrap_func_with_coiled_prefect_task(
         _complete_matched_paper,
@@ -481,14 +603,6 @@ def _armm_inferred_source_flow(  # noqa: C901
     repos_to_look_up = {
         key: parts for key, parts in unique_repo_parts.items() if key not in stored_repositories
     }
-    print(f"Looking up {len(paper_alternate_dois)} papers in OpenAlex...")
-    paper_futures = look_up_paper_task.map(
-        paper_doi=list(paper_alternate_dois),
-        alternate_dois=list(paper_alternate_dois.values()),
-        source=unmapped(dataset_source_name),
-        open_alex_token=[next(cycled_open_alex_tokens) for _ in paper_alternate_dois],
-        semantic_scholar_api_key=unmapped(semantic_scholar_api_key),
-    )
     print(
         f"Looking up {len(repos_to_look_up)} repositories on GitHub "
         f"({len(stored_repositories)} more rebuilt from the database)..."
@@ -499,13 +613,67 @@ def _armm_inferred_source_flow(  # noqa: C901
         github_api_key=[next(cycled_github_tokens) for _ in repos_to_look_up],
     )
 
+    # Every paper goes through Semantic Scholar, even one already stored, to catch a newer DOI
+    print(f"Resolving {len(paper_alternate_dois)} paper DOIs with Semantic Scholar...")
+    resolved_dois = _resolve_paper_dois_in_batches(
+        list(paper_alternate_dois), semantic_scholar_api_key
+    )
+    if resolved_dois is None:
+        resolved_dois = _gather_results(
+            list(paper_alternate_dois),
+            resolve_doi_task.map(
+                paper_doi=list(paper_alternate_dois),
+                source=unmapped(dataset_source_name),
+                semantic_scholar_api_key=unmapped(semantic_scholar_api_key),
+            ),
+            "DOI resolution",
+        )
+
+    # Papers already stored (earlier batch, run or source) are rebuilt, not fetched
+    stored_papers: dict[str, types.ExpandedRepositoryDocumentPair] = {}
+    if database_path is not None and resolved_dois:
+        stored_open_alex_results = db_utils.get_stored_papers(
+            dois_by_paper={
+                paper_doi: [resolved_doi, paper_doi, *paper_alternate_dois[paper_doi]]
+                for paper_doi, resolved_doi in resolved_dois.items()
+            },
+            source=dataset_source_name,
+            database_path=database_path,
+        )
+        stored_papers = {
+            paper_doi: types.ExpandedRepositoryDocumentPair(
+                source=dataset_source_name,
+                paper_doi=paper_doi,
+                paper_alternate_dois=paper_alternate_dois[paper_doi],
+                open_alex_results=open_alex_results,
+            )
+            for paper_doi, open_alex_results in stored_open_alex_results.items()
+        }
+    # Stored papers are used as stored (title and abstract included); only new ones are fetched
+    papers_to_look_up = [doi for doi in resolved_dois if doi not in stored_papers]
+    print(
+        f"Looking up {len(papers_to_look_up)} papers in OpenAlex "
+        f"({len(stored_papers)} more rebuilt from the database)..."
+    )
+    paper_futures = look_up_paper_task.map(
+        paper_doi=papers_to_look_up,
+        resolved_paper_doi=[resolved_dois[doi] for doi in papers_to_look_up],
+        alternate_dois=[paper_alternate_dois[doi] for doi in papers_to_look_up],
+        source=unmapped(dataset_source_name),
+        open_alex_token=[next(cycled_open_alex_tokens) for _ in papers_to_look_up],
+        semantic_scholar_api_key=unmapped(semantic_scholar_api_key),
+    )
+
     # Step 4: join the results back onto the pairs
     looked_up_repositories = _gather_results(
         list(repos_to_look_up), repository_futures, "repository lookup"
     )
     pairs = _attach_results(
         pairs,
-        papers=_gather_results(list(paper_alternate_dois), paper_futures, "paper lookup"),
+        papers={
+            **stored_papers,
+            **_gather_results(papers_to_look_up, paper_futures, "paper lookup"),
+        },
         repositories={**stored_repositories, **looked_up_repositories},
     )
 
@@ -582,7 +750,11 @@ def _armm_inferred_source_flow(  # noqa: C901
         return None
 
     # Step 7: stage-two lookups for matches only, once per unique paper and repository
-    papers_to_complete = {pair.paper_doi: pair for pair in matched_pairs}
+    # Papers rebuilt from the database keep their stored authors and grants
+    papers_to_complete = {
+        pair.paper_doi: pair for pair in matched_pairs if pair.paper_doi not in stored_papers
+    }
+    all_matched_papers = {pair.paper_doi for pair in matched_pairs}
     all_matched_repositories = {_typed_repository_key(pair): pair for pair in matched_pairs}
     # Repositories rebuilt from the database keep their stored details; fresh ones get a call
     repositories_to_complete = {
@@ -590,7 +762,10 @@ def _armm_inferred_source_flow(  # noqa: C901
         for key, pair in all_matched_repositories.items()
         if key not in stored_repositories
     }
-    print(f"Getting authors and grants for {len(papers_to_complete)} matched papers...")
+    print(
+        f"Getting authors and grants for {len(papers_to_complete)} of "
+        f"{len(all_matched_papers)} matched papers (the rest use their stored details)..."
+    )
     completed_paper_futures = complete_paper_task.map(
         paper_pair=list(papers_to_complete.values()),
         open_alex_token=[next(cycled_open_alex_tokens) for _ in papers_to_complete],
@@ -625,9 +800,12 @@ def _armm_inferred_source_flow(  # noqa: C901
     )
     ready_for_storage = _attach_results(
         matched_pairs,
-        papers=_gather_results(
-            list(papers_to_complete), completed_paper_futures, "matched paper lookup"
-        ),
+        papers={
+            **stored_papers,
+            **_gather_results(
+                list(papers_to_complete), completed_paper_futures, "matched paper lookup"
+            ),
+        },
         repositories=completed_repositories,
     )
 
@@ -650,6 +828,8 @@ def _armm_inferred_source_flow(  # noqa: C901
         "scored": len(scored),
         "matches": len(matched_pairs),
         "completed": len(ready_for_storage),
+        "papers_reused_from_database": len(stored_papers),
+        "papers_stage_two_skipped": len(all_matched_papers) - len(papers_to_complete),
         "repositories_reused_from_database": len(stored_repositories),
         "repositories_stage_two_skipped": len(all_matched_repositories)
         - len(repositories_to_complete),
@@ -736,6 +916,85 @@ def extract_links(
     )
 
 
+def _load_semantic_scholar_api_key() -> str:
+    """Read the Semantic Scholar API key from the environment, or fail with a clear message."""
+    try:
+        return os.environ["SEMANTIC_SCHOLAR_API_KEY"]
+    except KeyError as e:
+        raise KeyError("Please set the SEMANTIC_SCHOLAR_API_KEY environment variable.") from e
+
+
+def _read_unprocessed_links(links_parquet_file: str, processed_rows_file: Path) -> pl.DataFrame:
+    """Read the links parquet, leaving out the rows a prior run of this source processed."""
+    links_df = pl.read_parquet(links_parquet_file).select(
+        "paper_doi", "alternate_dois", "github_link"
+    )
+    print(f"Found {len(links_df)} rows in parquet file.")
+    if processed_rows_file.exists():
+        processed_df = pl.read_parquet(processed_rows_file)
+        links_df = links_df.join(processed_df, on=["paper_doi", "github_link"], how="anti")
+        print(f"Skipped already-processed rows (from cache: {processed_rows_file}).")
+    return links_df
+
+
+def _process_row_batches(
+    row_batches: list[tuple[dict[str, Any], ...]],
+    dataset_source_name: str,
+    results_folder: Path,
+    processed_rows_file: Path,
+    article_repository_matching_batch_size: int,
+    gpu_workers: int,
+    database_path: str | None,
+    use_coiled: bool,
+    coiled_region: str,
+    cycled_github_tokens: GitHubTokensCycler,
+    open_alex_tokens: list[str],
+    semantic_scholar_api_key: str,
+) -> None:
+    """Run the flow over each batch of rows, recording the batch as processed afterwards."""
+    for batch_index, row_batch in enumerate(tqdm(row_batches, desc="Row Batches")):
+        batch_counts: dict[str, int] | None = {}
+
+        try:
+            # Start the flow
+            batch_counts = _armm_inferred_source_flow(
+                rows=list(row_batch),
+                dataset_source_name=dataset_source_name,
+                results_folder=results_folder,
+                article_repository_matching_batch_size=article_repository_matching_batch_size,
+                gpu_workers=gpu_workers,
+                database_path=database_path,
+                use_coiled=use_coiled,
+                coiled_region=coiled_region,
+                cycled_github_tokens=cycled_github_tokens,
+                open_alex_tokens=open_alex_tokens,
+                semantic_scholar_api_key=semantic_scholar_api_key,
+            )
+            print(f"Batch {batch_index} counts: {batch_counts}")
+
+        except Exception as e:
+            print(f"Something went wrong processing row batch {batch_index}.")
+            print("Error:", str(e))
+            print(traceback.format_exc())
+
+        finally:
+            # Record the batch as processed, even after an error, unless it stopped early
+            if batch_counts is not None:
+                _append_rows_to_parquet(
+                    [
+                        {"paper_doi": row["paper_doi"], "github_link": row["github_link"]}
+                        for row in row_batch
+                    ],
+                    processed_rows_file,
+                )
+
+        time.sleep(1)
+
+        if _shutdown_requested.is_set():
+            print("Shutdown requested — exiting after completing current batch.")
+            break
+
+
 @app.command()
 def ingest(
     links_parquet_file: str = typer.Argument(
@@ -787,10 +1046,7 @@ def ingest(
     open_alex_tokens = _load_open_alex_tokens(open_alex_tokens_file)
 
     # Get semantic scholar API key
-    try:
-        semantic_scholar_api_key = os.environ["SEMANTIC_SCHOLAR_API_KEY"]
-    except KeyError as e:
-        raise KeyError("Please set the SEMANTIC_SCHOLAR_API_KEY environment variable.") from e
+    semantic_scholar_api_key = _load_semantic_scholar_api_key()
 
     # Ignore prefect task introspection warnings
     os.environ["PREFECT_TASK_INTROSPECTION_WARN_THRESHOLD"] = "0"
@@ -821,61 +1077,36 @@ def ingest(
     print("-" * 80)
 
     # Read the links and skip the rows a prior run of this source already processed
-    links_df = pl.read_parquet(links_parquet_file).select(
-        "paper_doi", "alternate_dois", "github_link"
-    )
-    print(f"Found {len(links_df)} rows in parquet file.")
-    if processed_rows_file.exists():
-        processed_df = pl.read_parquet(processed_rows_file)
-        links_df = links_df.join(processed_df, on=["paper_doi", "github_link"], how="anti")
-        print(f"Skipped already-processed rows (from cache: {processed_rows_file}).")
+    links_df = _read_unprocessed_links(links_parquet_file, processed_rows_file)
 
     # Iter over rows in batches
     row_batches = list(itertools.batched(links_df.to_dicts(), batch_size))
     print(f"Processing {len(links_df)} rows in {len(row_batches)} batches...")
     # Shut this run's Coiled clusters down however the loop ends
     try:
-        for batch_index, row_batch in enumerate(tqdm(row_batches, desc="Row Batches")):
-            batch_counts: dict[str, int] | None = {}
+        # Start all three clusters at once rather than one after another in the first batch
+        if use_coiled and row_batches:
+            _warm_up_clusters(
+                n_github_tokens=len(cycled_github_tokens),
+                n_open_alex_tokens=len(open_alex_tokens),
+                gpu_workers=gpu_workers,
+                coiled_region=coiled_region,
+            )
 
-            try:
-                # Start the flow
-                batch_counts = _armm_inferred_source_flow(
-                    rows=list(row_batch),
-                    dataset_source_name=versioned_source_name,
-                    results_folder=results_folder,
-                    article_repository_matching_batch_size=article_repository_matching_batch_size,
-                    gpu_workers=gpu_workers,
-                    database_path=database_path,
-                    use_coiled=use_coiled,
-                    coiled_region=coiled_region,
-                    cycled_github_tokens=cycled_github_tokens,
-                    open_alex_tokens=open_alex_tokens,
-                    semantic_scholar_api_key=semantic_scholar_api_key,
-                )
-                print(f"Batch {batch_index} counts: {batch_counts}")
-
-            except Exception as e:
-                print(f"Something went wrong processing row batch {batch_index}.")
-                print("Error:", str(e))
-                print(traceback.format_exc())
-
-            finally:
-                # Record the batch as processed, even after an error, unless it stopped early
-                if batch_counts is not None:
-                    _append_rows_to_parquet(
-                        [
-                            {"paper_doi": row["paper_doi"], "github_link": row["github_link"]}
-                            for row in row_batch
-                        ],
-                        processed_rows_file,
-                    )
-
-            time.sleep(1)
-
-            if _shutdown_requested.is_set():
-                print("Shutdown requested — exiting after completing current batch.")
-                break
+        _process_row_batches(
+            row_batches=row_batches,
+            dataset_source_name=versioned_source_name,
+            results_folder=results_folder,
+            processed_rows_file=processed_rows_file,
+            article_repository_matching_batch_size=article_repository_matching_batch_size,
+            gpu_workers=gpu_workers,
+            database_path=database_path,
+            use_coiled=use_coiled,
+            coiled_region=coiled_region,
+            cycled_github_tokens=cycled_github_tokens,
+            open_alex_tokens=open_alex_tokens,
+            semantic_scholar_api_key=semantic_scholar_api_key,
+        )
     finally:
         _close_coiled_clusters()
 

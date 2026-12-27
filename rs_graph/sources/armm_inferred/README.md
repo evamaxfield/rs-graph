@@ -59,26 +59,33 @@ python -m rs_graph.bin.armm_inferred_source_pipeline ingest links.parquet armm-i
 python -m rs_graph.bin.armm_inferred_source_pipeline ingest links.parquet armm-inferred-pmc path/to/rs-graph.db --use-coiled
 ```
 
+With `--use-coiled`, the OpenAlex, GitHub and GPU clusters are started together before the
+first batch, instead of one after another as each is first used.
+
 For each batch of rows (500 by default; a paper whose rows straddle two batches is looked up
 once in each), the flow does:
 
 1. Parse the links into pairs (`code_host_parsing.filter_repo_paper_pairs`).
 2. Early database check: drop pairs the database already holds, under the paper's DOI or any
    alternate DOI (`db_utils.filter_stored_pairs`). Pairs already held cost no API calls.
-3. Stage-one lookups, once per unique paper (OpenAlex, with Semantic Scholar DOI resolution
-   falling back to the alternate DOIs) and once per unique repository (GitHub metadata, README,
-   commit count), on the `open_alex_cluster` and `github_cluster` at the same time. A repository
-   already in the database (from any earlier batch, run or source) is rebuilt from it instead
-   (`db_utils.get_stored_repositories`) and used as stored, README and commit count included,
-   with no GitHub call. A dry run has no database, so
-   everything comes from GitHub. Non-matches and 404s are never stored, so they are looked up
-   again when they recur.
+3. Stage-one lookups, once per unique paper and once per unique repository (GitHub metadata,
+   README, commit count), on the `open_alex_cluster` and `github_cluster` at the same time.
+   Every paper first goes through Semantic Scholar DOI resolution, stored or not, to catch a
+   published version. A paper whose resolved DOI, given DOI or any alternate DOI is already in
+   the database (from any earlier batch, run or source) is rebuilt from it
+   (`db_utils.get_stored_papers`) and used as stored, title and abstract included, with no
+   OpenAlex call; the DOIs it was found under are added to it as alternate DOIs. Other papers
+   are fetched from OpenAlex, falling back to the alternate DOIs. A repository already in the
+   database is rebuilt from it likewise (`db_utils.get_stored_repositories`), README and commit
+   count included, with no GitHub call. A dry run has no database, so everything comes from
+   the APIs. Non-matches and 404s are never stored, so they are looked up again when they recur.
 4. Join the results onto the pairs and summarize errors. A paper's alternate DOIs are every
    other DOI it is known by (its first row's alternates, Semantic Scholar's resolved DOI and
    the one OpenAlex lacked), never the stored DOI itself.
 5. Second database check with the resolved DOI, then drop duplicate (DOI, repository) pairs.
 6. Score every pair with the ARMM on the `gpu_cluster` (`entity_matching.predict_article_repository_pairs`).
-7. Stage-two lookups for matches only: authors, institutions and grants; repository languages,
+7. Stage-two lookups for matches only: authors, institutions and grants, for papers fetched
+   fresh this run only (a paper rebuilt from the database keeps its stored ones); repository languages,
    contributor logins and files, for repositories fetched fresh from GitHub this run only. A
    repository rebuilt from the database keeps its stored languages, contributors and files, even
    empty ones, and gets no call. Then one profile lookup per unique contributor login in the
