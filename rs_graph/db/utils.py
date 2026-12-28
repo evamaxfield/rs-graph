@@ -2,6 +2,7 @@
 
 import time
 import traceback
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -988,6 +989,415 @@ def check_repository_in_db(
             repository_found = repository_model is not None
 
     return repository_found
+
+
+def get_stored_developer_profiles(
+    code_host: str,
+    usernames: list[str],
+    database_path: str,
+) -> dict[str, tuple[str | None, str | None]]:
+    """Return (name, email) by lowercased username for the developer accounts already stored."""
+    engine = get_engine(database_path=database_path)
+    profiles: dict[str, tuple[str | None, str | None]] = {}
+    with Session(engine) as session:
+        code_host_stmt = select(db_models.CodeHost).where(
+            db_models.CodeHost.name == code_host.lower().strip()
+        )
+        code_host_model = session.exec(code_host_stmt).first()
+        if code_host_model is None:
+            return profiles
+
+        # Query in chunks to stay under SQLite's limit on query variables
+        lowered = [username.lower().strip() for username in usernames]
+        for start in range(0, len(lowered), 500):
+            account_stmt = select(db_models.DeveloperAccount).where(
+                db_models.DeveloperAccount.code_host_id == code_host_model.id,
+                col(db_models.DeveloperAccount.username).in_(lowered[start : start + 500]),
+            )
+            for account in session.exec(account_stmt):
+                profiles[account.username] = (account.name, account.email)
+
+    return profiles
+
+
+def _unsaved_copy[ModelT: SQLModel](model: ModelT) -> ModelT:
+    """Return a new model with the same values but no id, timestamps or foreign keys.
+
+    `store_full_details` fills in the foreign keys and then finds the stored row by its unique
+    columns, so the copy is only used if the row is somehow missing.
+    """
+    data = model.model_dump(exclude={"id", "created_datetime", "updated_datetime"})
+    for foreign_key in (
+        "code_host_id",
+        "repository_id",
+        "developer_account_id",
+        "source_id",
+        "primary_location_id",
+        "best_open_access_location_id",
+        "document_id",
+        "researcher_id",
+        "topic_id",
+        "funder_id",
+        "document_contributor_id",
+        "institution_id",
+    ):
+        if foreign_key in data:
+            data[foreign_key] = None
+
+    return type(model)(**data)
+
+
+def get_stored_repositories(
+    code_host: str,
+    repositories: list[types.RepoParts],
+    database_path: str,
+) -> dict[str, types.GitHubResultModels]:
+    """
+    Rebuild the GitHub results of the repositories already stored, by lowercased `owner/name`.
+
+    The models are new and unsaved, so `store_full_details` finds the stored rows as it does
+    for fresh API results. A part the database lacks (no README, languages, contributors or
+    files) is None, the same as when the API call for it was never made.
+    """
+    engine = get_engine(database_path=database_path)
+    results: dict[str, types.GitHubResultModels] = {}
+    wanted = {f"{repo.owner}/{repo.name}".lower() for repo in repositories}
+    owners = sorted({repo.owner.lower() for repo in repositories})
+    with Session(engine) as session:
+        code_host_stmt = select(db_models.CodeHost).where(
+            db_models.CodeHost.name == code_host.lower().strip()
+        )
+        code_host_model = session.exec(code_host_stmt).first()
+        if code_host_model is None:
+            return results
+
+        # Query in chunks to stay under SQLite's limit on query variables
+        stored: list[db_models.Repository] = []
+        for start in range(0, len(owners), 500):
+            repository_stmt = select(db_models.Repository).where(
+                db_models.Repository.code_host_id == code_host_model.id,
+                col(db_models.Repository.owner).in_(owners[start : start + 500]),
+            )
+            # The owner query can return an owner's other repositories, so keep the wanted ones
+            stored.extend(
+                repository
+                for repository in session.exec(repository_stmt)
+                if f"{repository.owner}/{repository.name}" in wanted
+            )
+
+        stored_by_id = {repository.id: repository for repository in stored}
+        readmes: dict[int, db_models.RepositoryReadme] = {}
+        languages: dict[int, list[db_models.RepositoryLanguage]] = {}
+        files: dict[int, list[db_models.RepositoryFile]] = {}
+        contributors: dict[int, list[types.RepositoryContributorDetails]] = {}
+        repository_ids = [repository_id for repository_id in stored_by_id if repository_id]
+        for start in range(0, len(repository_ids), 500):
+            ids = repository_ids[start : start + 500]
+            for readme in session.exec(
+                select(db_models.RepositoryReadme).where(
+                    col(db_models.RepositoryReadme.repository_id).in_(ids)
+                )
+            ):
+                assert readme.repository_id is not None
+                readmes[readme.repository_id] = readme
+            for language in session.exec(
+                select(db_models.RepositoryLanguage).where(
+                    col(db_models.RepositoryLanguage.repository_id).in_(ids)
+                )
+            ):
+                assert language.repository_id is not None
+                languages.setdefault(language.repository_id, []).append(language)
+            for repository_file in session.exec(
+                select(db_models.RepositoryFile).where(
+                    col(db_models.RepositoryFile.repository_id).in_(ids)
+                )
+            ):
+                assert repository_file.repository_id is not None
+                files.setdefault(repository_file.repository_id, []).append(repository_file)
+            contributor_stmt = select(
+                db_models.RepositoryContributor, db_models.DeveloperAccount
+            ).where(
+                col(db_models.RepositoryContributor.repository_id).in_(ids),
+                db_models.DeveloperAccount.id
+                == db_models.RepositoryContributor.developer_account_id,
+            )
+            for contributor, account in session.exec(contributor_stmt):
+                assert contributor.repository_id is not None
+                contributors.setdefault(contributor.repository_id, []).append(
+                    types.RepositoryContributorDetails(
+                        developer_account_model=_unsaved_copy(account),
+                        repository_contributor_model=_unsaved_copy(contributor),
+                    )
+                )
+
+        for repository_id, repository in stored_by_id.items():
+            assert repository_id is not None
+            readme = readmes.get(repository_id)
+            results[f"{repository.owner}/{repository.name}"] = types.GitHubResultModels(
+                code_host_model=db_models.CodeHost(name=code_host_model.name),
+                repository_model=_unsaved_copy(repository),
+                repository_readme_model=_unsaved_copy(readme) if readme else None,
+                repository_language_models=[
+                    _unsaved_copy(language) for language in languages.get(repository_id, [])
+                ]
+                or None,
+                repository_contributor_details=contributors.get(repository_id) or None,
+                repository_file_models=[
+                    _unsaved_copy(repository_file)
+                    for repository_file in files.get(repository_id, [])
+                ]
+                or None,
+            )
+
+    return results
+
+
+_STORED_ID_CHUNK_SIZE = 500
+
+
+def _chunked[T](values: list[T], size: int = _STORED_ID_CHUNK_SIZE) -> Iterator[list[T]]:
+    """Yield the values in chunks, to stay under SQLite's limit on query parameters."""
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
+
+
+def _find_stored_documents(
+    session: Session,
+    normalized: dict[str, list[str]],
+) -> dict[str, db_models.Document]:
+    """Find the stored document of each paper key, by primary or alternate DOI."""
+    all_dois = sorted({doi for dois in normalized.values() for doi in dois})
+    documents_by_doi: dict[str, db_models.Document] = {}
+    for chunk in _chunked(all_dois):
+        for document in session.exec(
+            select(db_models.Document).where(col(db_models.Document.doi).in_(chunk))
+        ):
+            documents_by_doi[document.doi] = document
+        alternate_stmt = select(db_models.DocumentAlternateDOI, db_models.Document).where(
+            col(db_models.DocumentAlternateDOI.doi).in_(chunk),
+            db_models.Document.id == db_models.DocumentAlternateDOI.document_id,
+        )
+        for alternate, document in session.exec(alternate_stmt):
+            documents_by_doi.setdefault(alternate.doi, document)
+
+    # Resolved DOI first, so a paper maps to the document of its published version
+    found: dict[str, db_models.Document] = {}
+    for key, dois in normalized.items():
+        for doi in dois:
+            if doi in documents_by_doi:
+                found[key] = documents_by_doi[doi]
+                break
+    return found
+
+
+def _read_stored_abstracts(
+    session: Session,
+    document_ids: list[int],
+) -> dict[int, db_models.DocumentAbstract]:
+    """Read the stored abstract of each document."""
+    abstracts: dict[int, db_models.DocumentAbstract] = {}
+    for ids in _chunked(document_ids):
+        for abstract in session.exec(
+            select(db_models.DocumentAbstract).where(
+                col(db_models.DocumentAbstract.document_id).in_(ids)
+            )
+        ):
+            assert abstract.document_id is not None
+            abstracts[abstract.document_id] = abstract
+    return abstracts
+
+
+def _read_stored_alternate_dois(
+    session: Session,
+    document_ids: list[int],
+) -> dict[int, list[str]]:
+    """Read the stored alternate DOIs of each document."""
+    alternate_dois: dict[int, list[str]] = {}
+    for ids in _chunked(document_ids):
+        for alternate in session.exec(
+            select(db_models.DocumentAlternateDOI).where(
+                col(db_models.DocumentAlternateDOI.document_id).in_(ids)
+            )
+        ):
+            alternate_dois.setdefault(alternate.document_id, []).append(alternate.doi)
+    return alternate_dois
+
+
+def _read_stored_topics(
+    session: Session,
+    document_ids: list[int],
+) -> dict[int, list[types.TopicDetails]]:
+    """Read the stored topics of each document."""
+    topics: dict[int, list[types.TopicDetails]] = {}
+    for ids in _chunked(document_ids):
+        topic_stmt = select(db_models.DocumentTopic, db_models.Topic).where(
+            col(db_models.DocumentTopic.document_id).in_(ids),
+            db_models.Topic.id == db_models.DocumentTopic.topic_id,
+        )
+        for document_topic, topic in session.exec(topic_stmt):
+            assert document_topic.document_id is not None
+            topics.setdefault(document_topic.document_id, []).append(
+                types.TopicDetails(
+                    topic_model=_unsaved_copy(topic),
+                    document_topic_model=_unsaved_copy(document_topic),
+                )
+            )
+    return topics
+
+
+def _read_stored_researchers(
+    session: Session,
+    document_ids: list[int],
+) -> dict[int, list[types.ResearcherDetails]]:
+    """Read the stored authors of each document, with their institutions."""
+    researchers: dict[int, list[types.ResearcherDetails]] = {}
+    for ids in _chunked(document_ids):
+        contributor_stmt = select(db_models.DocumentContributor, db_models.Researcher).where(
+            col(db_models.DocumentContributor.document_id).in_(ids),
+            db_models.Researcher.id == db_models.DocumentContributor.researcher_id,
+        )
+        for contributor, researcher in session.exec(contributor_stmt):
+            assert contributor.document_id is not None and contributor.id is not None
+            institution_stmt = select(db_models.Institution).where(
+                db_models.Institution.id
+                == db_models.DocumentContributorInstitution.institution_id,
+                db_models.DocumentContributorInstitution.document_contributor_id
+                == contributor.id,
+            )
+            researchers.setdefault(contributor.document_id, []).append(
+                types.ResearcherDetails(
+                    researcher_model=_unsaved_copy(researcher),
+                    document_contributor_model=_unsaved_copy(contributor),
+                    institution_models=[
+                        _unsaved_copy(institution)
+                        for institution in session.exec(institution_stmt)
+                    ],
+                )
+            )
+    return researchers
+
+
+def _read_stored_funding(
+    session: Session,
+    document_ids: list[int],
+) -> dict[int, list[types.FundingInstanceDetails]]:
+    """Read the stored funding of each document, with the funders."""
+    funding: dict[int, list[types.FundingInstanceDetails]] = {}
+    for ids in _chunked(document_ids):
+        funding_stmt = select(
+            db_models.DocumentFundingInstance,
+            db_models.FundingInstance,
+            db_models.Funder,
+        ).where(
+            col(db_models.DocumentFundingInstance.document_id).in_(ids),
+            db_models.FundingInstance.id
+            == db_models.DocumentFundingInstance.funding_instance_id,
+            db_models.Funder.id == db_models.FundingInstance.funder_id,
+        )
+        for document_funding, funding_instance, funder in session.exec(funding_stmt):
+            funding.setdefault(document_funding.document_id, []).append(
+                types.FundingInstanceDetails(
+                    funder_model=_unsaved_copy(funder),
+                    funding_instance_model=_unsaved_copy(funding_instance),
+                )
+            )
+    return funding
+
+
+def _read_stored_locations(
+    session: Session,
+    documents: Iterable[db_models.Document],
+) -> dict[int, tuple[db_models.Location, db_models.Source | None]]:
+    """Read the primary and best open access locations of the documents, with their sources."""
+    location_ids = {
+        location_id
+        for document in documents
+        for location_id in (
+            document.primary_location_id,
+            document.best_open_access_location_id,
+        )
+        if location_id is not None
+    }
+    locations: dict[int, tuple[db_models.Location, db_models.Source | None]] = {}
+    for location_id in location_ids:
+        location = session.get(db_models.Location, location_id)
+        if location is not None:
+            source_model = (
+                session.get(db_models.Source, location.source_id)
+                if location.source_id is not None
+                else None
+            )
+            locations[location_id] = (location, source_model)
+    return locations
+
+
+def get_stored_papers(
+    dois_by_paper: dict[str, list[str]],
+    source: str,
+    database_path: str,
+) -> dict[str, types.OpenAlexResultModels]:
+    """
+    Rebuild the OpenAlex results of the papers already stored, by the key given in the input.
+
+    Each paper is given with every DOI it is known by, resolved DOI first; the stored document
+    is the first one found under any of them, as its primary or an alternate DOI. The models are
+    new and unsaved, so `store_full_details` finds the stored rows as it does for fresh API
+    results. A part the database lacks is empty, the same as when the API call was never made.
+    The dataset source is the one given, not the one the document was first stored under.
+    """
+    engine = get_engine(database_path=database_path)
+    results: dict[str, types.OpenAlexResultModels] = {}
+    normalized = {
+        key: list(dict.fromkeys(normalize_doi(doi) for doi in dois))
+        for key, dois in dois_by_paper.items()
+    }
+    with Session(engine) as session:
+        found = _find_stored_documents(session, normalized)
+        document_ids = sorted({document.id for document in found.values() if document.id})
+
+        # Everything hanging off the documents, one reader per table
+        abstracts = _read_stored_abstracts(session, document_ids)
+        alternate_dois = _read_stored_alternate_dois(session, document_ids)
+        topics = _read_stored_topics(session, document_ids)
+        researchers = _read_stored_researchers(session, document_ids)
+        funding = _read_stored_funding(session, document_ids)
+        locations = _read_stored_locations(session, found.values())
+
+        for key, document in found.items():
+            assert document.id is not None
+            primary = locations.get(document.primary_location_id or -1)
+            best_oa = locations.get(document.best_open_access_location_id or -1)
+            abstract = abstracts.get(document.id)
+            results[key] = types.OpenAlexResultModels(
+                dataset_source_model=db_models.DatasetSource(name=source),
+                primary_document_source_model=(
+                    _unsaved_copy(primary[1]) if primary and primary[1] else None
+                ),
+                primary_location_model=_unsaved_copy(primary[0]) if primary else None,
+                best_oa_document_source_model=(
+                    _unsaved_copy(best_oa[1]) if best_oa and best_oa[1] else None
+                ),
+                best_oa_location_model=_unsaved_copy(best_oa[0]) if best_oa else None,
+                document_model=_unsaved_copy(document),
+                document_abstract_model=(
+                    _unsaved_copy(abstract)
+                    if abstract
+                    else db_models.DocumentAbstract(document_id=None, content=None)
+                ),
+                # The other DOIs this paper is known by are added, so later runs find it by them
+                document_alternate_dois=[
+                    doi
+                    for doi in dict.fromkeys(
+                        [*alternate_dois.get(document.id, []), *normalized[key]]
+                    )
+                    if doi != document.doi
+                ],
+                topic_details=topics.get(document.id, []),
+                researcher_details=researchers.get(document.id, []),
+                funding_instance_details=funding.get(document.id, []),
+            )
+
+    return results
 
 
 def update_researcher_developer_account_link_with_new_process_dt(
