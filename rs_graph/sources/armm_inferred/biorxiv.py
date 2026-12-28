@@ -29,6 +29,8 @@ SOURCE_NAME = "biorxiv"
 BUCKET = "biorxiv-src-monthly"
 S3_PREFIXES = ("Current_Content/", "Back_Content/")
 API_URL = "https://api.biorxiv.org/details"
+# Published-DOI lookups in flight at once
+LOOKUP_THREADS = 12
 
 
 def list_meca_objects(bucket: str, prefixes: tuple[str, ...]) -> pl.DataFrame:
@@ -89,8 +91,9 @@ def published_dois_for(
             ]
             return LookupResult(True, documents.clean_doi(found[-1]) if found else None)
 
+        # The API answers slowly (often 5-10 s) but handles many requests at once
         return api_cache.run_lookups(
-            rows, lookup_published_doi, 4, f"{server} API published DOIs"
+            rows, lookup_published_doi, LOOKUP_THREADS, f"{server} API published DOIs"
         )
 
     return lookup

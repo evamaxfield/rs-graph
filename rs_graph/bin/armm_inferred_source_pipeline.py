@@ -16,12 +16,12 @@ Two commands:
 
 import itertools
 import os
+import pickle
 import signal
 import time
 import traceback
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -455,7 +455,7 @@ def _warm_up_clusters(
     gpu_workers: int,
     coiled_region: str,
 ) -> None:
-    """Start the OpenAlex, GitHub and GPU clusters at the same time.
+    """Start the OpenAlex, GitHub and GPU clusters before batch 0, one after another.
 
     The batches then find them running, because functions with the same name share a cluster.
     """
@@ -843,9 +843,10 @@ def _armm_inferred_source_flow(  # noqa: C901
     print("Storing full details of article-repository pairs...")
     stored_pairs: list[types.StoredRepositoryDocumentPair] = []
     for pair in ready_for_storage:
-        # Pairs may share models, and storing a pair fills in the models' database IDs
+        # Pairs may share models, and storing a pair fills in the models' database IDs; a pickle
+        # round trip copies them, where deepcopy breaks the SQLAlchemy state (inserts NULLs)
         stored_pair = db_utils.store_full_details(
-            pair=deepcopy(pair), database_path=database_path
+            pair=pickle.loads(pickle.dumps(pair)), database_path=database_path
         )
         if isinstance(stored_pair, types.ErrorResult):
             print(
@@ -1021,6 +1022,7 @@ def ingest(
     github_tokens_file: str = DEFAULT_GITHUB_TOKENS_FILE,
     open_alex_tokens_file: str = DEFAULT_OPEN_ALEX_TOKENS_FILE,
     results_dir: Path = RESULTS_DIR,
+    source_version: str = rs_graph_version,
     dry_run: bool = False,
 ) -> None:
     """
@@ -1055,7 +1057,8 @@ def ingest(
     cycled_github_tokens = GitHubTokensCycler(gh_tokens_file=github_tokens_file)
 
     # A dry run keeps its results apart, so a real run later starts clean
-    versioned_source_name = f"{dataset_source_name}-v{rs_graph_version}"
+    # A pinned source_version keeps the name fixed across commits, so a stopped run resumes
+    versioned_source_name = f"{dataset_source_name}-v{source_version}"
     results_folder = results_dir / versioned_source_name
     if dry_run:
         results_folder = results_folder / DRY_RUN_FOLDER_NAME
@@ -1084,7 +1087,7 @@ def ingest(
     print(f"Processing {len(links_df)} rows in {len(row_batches)} batches...")
     # Shut this run's Coiled clusters down however the loop ends
     try:
-        # Start all three clusters at once rather than one after another in the first batch
+        # Start all three clusters before batch 0, one after another (coiled runs them in turn)
         if use_coiled and row_batches:
             _warm_up_clusters(
                 n_github_tokens=len(cycled_github_tokens),

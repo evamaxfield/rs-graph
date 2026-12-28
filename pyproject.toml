@@ -144,11 +144,15 @@ zip-safe = false
 include-package-data = true
 
 [tool.setuptools.packages.find]
+include = ["rs_graph*"]
 exclude = ["*docs/*", "*tests/*"]
 
 [tool.setuptools.package-data]
 "*" = ["py.typed"]
 "rs_graph.release" = ["templates/*"]
+
+[tool.setuptools.exclude-package-data]
+"rs_graph.data.files" = ["*.parquet"]
 
 # tools
 # https://github.com/charliermarsh/ruff

@@ -21,6 +21,7 @@ from __future__ import annotations
 import gzip
 import json
 import re
+import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -70,7 +71,8 @@ def safe_name(key: str) -> str:
 def write_atomic(path: Path, data: bytes) -> None:
     """Write bytes to a .tmp file beside the target, then move it into place."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    # One .tmp name per thread, since two lookups of one key can finish at the same time
+    tmp_path = path.with_suffix(f"{path.suffix}.{threading.get_ident()}.tmp")
     tmp_path.write_bytes(data)
     tmp_path.replace(path)
 

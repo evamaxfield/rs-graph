@@ -57,10 +57,13 @@ python -m rs_graph.bin.armm_inferred_source_pipeline ingest links.parquet armm-i
 
 # A real run
 python -m rs_graph.bin.armm_inferred_source_pipeline ingest links.parquet armm-inferred-pmc path/to/rs-graph.db --use-coiled
+
+# Resume a stopped run: pass the version it printed (without any .d<date> part) every time
+python -m rs_graph.bin.armm_inferred_source_pipeline ingest links.parquet armm-inferred-pmc path/to/rs-graph.db --use-coiled --source-version 0.1.dev890+g467aedee9
 ```
 
-With `--use-coiled`, the OpenAlex, GitHub and GPU clusters are started together before the
-first batch, instead of one after another as each is first used.
+With `--use-coiled`, the OpenAlex, GitHub and GPU clusters are started before the first batch,
+one after another (coiled starts them in turn), instead of as each is first used.
 
 For each batch of rows (500 by default; a paper whose rows straddle two batches is looked up
 once in each), the flow does:
