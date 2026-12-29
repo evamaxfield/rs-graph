@@ -2,7 +2,7 @@
 
 import itertools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, overload
 
@@ -10,7 +10,10 @@ import coiled
 import polars as pl
 import yaml
 from prefect import Task, task
+from prefect.cache_policies import NO_CACHE
 
+from rs_graph import types
+from rs_graph.enrichment import github
 from rs_graph.utils import api_stats
 
 ###############################################################################
@@ -24,11 +27,24 @@ DEFAULT_ERRORS_CACHE_FILE = DEFAULT_RESULTS_DIR / "errors-cache.parquet"
 # t4g.xlarge has 4 vCPUs: 2 threads each for I/O-bound API calls, 1 each for CPU-bound work
 API_THREADS_PER_MACHINE = 8
 CPU_THREADS_PER_MACHINE = 4
-# OpenAlex allows 30 requests per second per key; step toward 27 after measuring
+# One t4g.2xlarge (8 vCPUs, 2 threads each) per OpenAlex key, so a key's requests share one
+# process and its 27 requests per second throttle (see enrichment/article.py)
+OPEN_ALEX_VM_TYPE = "t4g.2xlarge"
 OPEN_ALEX_CONCURRENT_REQUESTS_PER_KEY = 16
 GITHUB_CONCURRENT_REQUESTS_PER_TOKEN = 3
 
 ###############################################################################
+
+
+def _raise_if_github_rate_limit_abort(results: Iterable[Any]) -> None:
+    """Stop the run if any error result (alone or in a list) is a too-long GitHub wait."""
+    for result in results:
+        for item in result if isinstance(result, list) else [result]:
+            if (
+                isinstance(item, types.ErrorResult)
+                and github.GitHubRateLimitAbortError.__name__ in item.traceback
+            ):
+                raise github.GitHubRateLimitAbortError(f"{item.identifier}: {item.error}")
 
 
 def _append_rows_to_parquet(rows: list[dict], path: Path) -> None:
@@ -54,13 +70,16 @@ def _get_small_cpu_api_cluster(
     keepalive: str = "5m",
     host_setup_script: str | None = None,
     threads_per_machine: int = API_THREADS_PER_MACHINE,
+    vm_type: str = "t4g.xlarge",
 ) -> dict:
+    n_machines = math.ceil(concurrent_tasks / threads_per_machine)
     return {
         "keepalive": keepalive,
-        "vm_type": "t4g.xlarge",
+        "vm_type": vm_type,
         # Fixed [min, max] fleet: a single number let Coiled shut idle workers down for good
-        "n_workers": [math.ceil(concurrent_tasks / threads_per_machine)] * 2,
-        "threads_per_worker": threads_per_machine,
+        "n_workers": [n_machines] * 2,
+        # Spread the tasks evenly, so the fleet runs about `concurrent_tasks` threads
+        "threads_per_worker": math.ceil(concurrent_tasks / n_machines),
         "spot_policy": "spot_with_fallback",
         "local": not use_coiled,
         "region": coiled_region,
@@ -78,6 +97,8 @@ def _get_open_alex_cluster_kwargs(
         concurrent_tasks=n_open_alex_tokens * OPEN_ALEX_CONCURRENT_REQUESTS_PER_KEY,
         use_coiled=use_coiled,
         coiled_region=coiled_region,
+        threads_per_machine=OPEN_ALEX_CONCURRENT_REQUESTS_PER_KEY,
+        vm_type=OPEN_ALEX_VM_TYPE,
     )
 
 
@@ -186,7 +207,8 @@ def _wrap_func_with_coiled_prefect_task(
     _COILED_FUNCTIONS.append(coiled_func)
 
     def _run_and_keep_api_stats(*args, **kwargs):
-        result, stats = coiled_func(*args, **kwargs)
+        # pure=False makes Dask name the task with a UUID, not by pickling the arguments
+        result, stats = coiled_func.submit(*args, pure=False, **kwargs).result()
         api_stats.merge(stats)
         return result
 
@@ -195,6 +217,7 @@ def _wrap_func_with_coiled_prefect_task(
         name=func.__name__,  # type: ignore[attr-defined]
         log_prints=True,
         timeout_seconds=timeout_seconds,
+        cache_policy=NO_CACHE,  # Inputs are large and never reused
     )
     def normal_task(*args, **kwargs):
         return _run_and_keep_api_stats(*args, **kwargs)
@@ -206,6 +229,7 @@ def _wrap_func_with_coiled_prefect_task(
             name=func.__name__,  # type: ignore[attr-defined]
             log_prints=True,
             timeout_seconds=warmup_timeout_seconds,
+            cache_policy=NO_CACHE,  # Inputs are large and never reused
         )
         def warmup_task(*args, **kwargs):
             return _run_and_keep_api_stats(*args, **kwargs)

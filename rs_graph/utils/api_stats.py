@@ -95,11 +95,12 @@ def record(api: str, kind: str) -> None:
             _process_stats.add(api, kind)
 
 
-def record_status(api: str, status: int, body: str = "") -> None:
-    """Count the error kind of an HTTP status, if it is an error."""
+def record_status(api: str, status: int, body: str = "") -> str | None:
+    """Count the error kind of an HTTP status, if it is an error, and return the kind."""
     kind = classify_status(status, body)
     if kind is not None:
         record(api, kind)
+    return kind
 
 
 def count_responses(api: str) -> dict[str, list[Any]]:

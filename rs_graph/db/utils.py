@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Literal
 
 from prefect import task
+from prefect.cache_policies import NO_CACHE
 from sqlalchemy import event
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine
 from sqlmodel import (
     Session,
@@ -106,6 +108,22 @@ def _get_or_add_and_flush[ModelT: SQLModel](
     session.flush()
 
     return model
+
+
+# Columns the database fills in itself, left out of bulk inserts
+_DATABASE_FILLED_COLUMNS = {"id", "created_datetime", "updated_datetime"}
+
+
+def _add_all[ModelT: SQLModel](models: list[ModelT], session: Session, bulk: bool) -> None:
+    """Store the rows: one insert that skips existing rows if `bulk`, else a get-or-add each."""
+    if not bulk:
+        for model in models:
+            _get_or_add_and_flush(model=model, session=session)
+    elif models:
+        session.exec(
+            sqlite_insert(type(models[0])).on_conflict_do_nothing(),
+            params=[model.model_dump(exclude=_DATABASE_FILLED_COLUMNS) for model in models],
+        )
 
 
 def store_full_details(  # noqa: C901
@@ -300,10 +318,14 @@ def store_full_details(  # noqa: C901
             pair.github_results.repository_model.code_host_id = (
                 pair.github_results.code_host_model.id
             )
+            unsaved_repository = pair.github_results.repository_model
             pair.github_results.repository_model = _get_or_add_and_flush(
                 model=pair.github_results.repository_model, session=session
             )
             assert pair.github_results.repository_model.id is not None
+
+            # A repository made just now has no languages or files yet, so they need no lookups
+            is_new_repository = pair.github_results.repository_model is unsaved_repository
 
             # Store the README
             if pair.github_results.repository_readme_model is not None:
@@ -318,13 +340,21 @@ def store_full_details(  # noqa: C901
             if pair.github_results.repository_language_models is not None:
                 for repo_language in pair.github_results.repository_language_models:
                     repo_language.repository_id = pair.github_results.repository_model.id
-                    repo_language = _get_or_add_and_flush(model=repo_language, session=session)
+                _add_all(
+                    pair.github_results.repository_language_models,
+                    session=session,
+                    bulk=is_new_repository,
+                )
 
             # Store the repository file models
             if pair.github_results.repository_file_models is not None:
                 for repo_file in pair.github_results.repository_file_models:
                     repo_file.repository_id = pair.github_results.repository_model.id
-                    repo_file = _get_or_add_and_flush(model=repo_file, session=session)
+                _add_all(
+                    pair.github_results.repository_file_models,
+                    session=session,
+                    bulk=is_new_repository,
+                )
 
             # Repository contributor details
             if pair.github_results.repository_contributor_details is not None:
@@ -346,12 +376,14 @@ def store_full_details(  # noqa: C901
                         pair.github_results.repository_model.id
                     )
                     repo_contributor_detail.repository_contributor_model.developer_account_id = repo_contributor_detail.developer_account_model.id  # noqa: E501
-                    repo_contributor_detail.repository_contributor_model = (
-                        _get_or_add_and_flush(
-                            model=repo_contributor_detail.repository_contributor_model,
-                            session=session,
-                        )
-                    )
+                _add_all(
+                    [
+                        detail.repository_contributor_model
+                        for detail in pair.github_results.repository_contributor_details
+                    ],
+                    session=session,
+                    bulk=is_new_repository,
+                )
 
             # Create a connection between the document and the repository
             if pair.document_repository_link_metadata is None:
@@ -452,6 +484,7 @@ def store_full_details(  # noqa: C901
     retries=3,
     retry_delay_seconds=3,
     retry_jitter_factor=0.5,
+    cache_policy=NO_CACHE,
 )
 def store_full_details_task(
     pair: types.ExpandedRepositoryDocumentPair | types.ErrorResult,
@@ -534,6 +567,7 @@ def store_dev_researcher_em_links(
     retries=3,
     retry_delay_seconds=3,
     retry_jitter_factor=0.5,
+    cache_policy=NO_CACHE,
 )
 def store_dev_researcher_em_links_task(
     pair: types.StoredRepositoryDocumentPair | types.ErrorResult,

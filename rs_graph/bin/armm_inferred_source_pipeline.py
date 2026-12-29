@@ -47,6 +47,7 @@ from rs_graph.bin.pipeline_utils import (
     _get_github_cluster_kwargs,
     _get_open_alex_cluster_kwargs,
     _load_open_alex_tokens,
+    _raise_if_github_rate_limit_abort,
     _wrap_func_with_coiled_prefect_task,
 )
 from rs_graph.bin.snowball_sampling_discovery import (
@@ -70,6 +71,7 @@ DRY_RUN_FOLDER_NAME = "dry-run"
 PREDICTIONS_FILE_NAME = "predictions.parquet"
 NON_MATCH_PREDICTIONS_FILE_NAME = "non-match-predictions.parquet"
 PROCESSED_ROWS_FILE_NAME = "processed-rows.parquet"
+MISSING_REPOSITORIES_FILE_NAME = "missing-repositories.parquet"
 WARM_UP_TIMEOUT_SECONDS = 1800
 
 ###############################################################################
@@ -99,10 +101,26 @@ def _stored_key(pair: types.ExpandedRepositoryDocumentPair) -> tuple[str, str]:
     )
 
 
-def _gather_results(keys: list[str], futures: Iterable[Any], label: str) -> dict[str, Any]:
-    """Wait for the futures, report the errors and return the successful results by key."""
+def _gather_results(
+    keys: list[str],
+    futures: Iterable[Any],
+    label: str,
+    not_found: set[str] | None = None,
+) -> dict[str, Any]:
+    """Wait for the futures, report the errors and return the successful results by key.
+
+    Stops the run if GitHub asked for too long a wait, and adds the keys GitHub says do not
+    exist (404) to `not_found`.
+    """
     results = dict(zip(keys, (future.result() for future in futures), strict=True))
     errors = [result for result in results.values() if isinstance(result, types.ErrorResult)]
+    _raise_if_github_rate_limit_abort(errors)
+    if not_found is not None:
+        not_found.update(
+            key
+            for key, result in results.items()
+            if isinstance(result, types.ErrorResult) and "HTTP Error 404" in result.error
+        )
     if errors:
         _summarize_errors(errors, label)
 
@@ -284,36 +302,49 @@ def _look_up_repository_for_matching(
 # Stage two: what storage needs, for matches only (run on the same clusters)
 
 
+# The only parts of an OpenAlex work that stage two reads
+STAGE_TWO_WORK_FIELDS = ("authorships", "awards")
+
+
+def _stage_two_work(pair: types.ExpandedRepositoryDocumentPair) -> dict[str, Any]:
+    """Keep only the parts of a paper's OpenAlex work that stage two reads."""
+    assert pair.pyalex_work is not None
+    return {
+        key: pair.pyalex_work[key] for key in STAGE_TWO_WORK_FIELDS if key in pair.pyalex_work
+    }
+
+
 def _complete_matched_paper(
-    paper_pair: types.ExpandedRepositoryDocumentPair,
+    open_alex_results: types.OpenAlexResultModels,
+    stage_two_work: dict[str, Any],
+    source: str,
     open_alex_token: str,
     semantic_scholar_api_key: str,
-) -> types.ExpandedRepositoryDocumentPair | types.ErrorResult:
+) -> types.OpenAlexResultModels | types.ErrorResult:
     """Add the authors, institutions and grants to a matched paper's OpenAlex results."""
-    assert paper_pair.open_alex_results is not None
-    open_alex_results = article.process_article(
-        paper_doi=paper_pair.open_alex_results.document_model.doi,
-        source=paper_pair.source,
+    return article.process_article(
+        paper_doi=open_alex_results.document_model.doi,
+        source=source,
         open_alex_token=open_alex_token,
         semantic_scholar_api_key=semantic_scholar_api_key,
-        existing_pyalex_work=paper_pair.pyalex_work,
-        existing_open_alex_results=paper_pair.open_alex_results,
+        existing_pyalex_work=stage_two_work,
+        existing_open_alex_results=open_alex_results,
     )
-    if isinstance(open_alex_results, types.ErrorResult):
-        return open_alex_results
-
-    return replace(paper_pair, open_alex_results=open_alex_results)
 
 
 def _complete_matched_repository(
-    pair: types.ExpandedRepositoryDocumentPair,
+    github_results: types.GitHubResultModels,
+    source: str,
     github_api_key: str,
 ) -> types.GitHubResultModels | types.ErrorResult:
     """Add the languages, contributors and files to a repository freshly fetched from GitHub."""
-    assert pair.repo_parts is not None and pair.github_results is not None
     return github.process_github_repo(
-        source=pair.source,
-        repo_parts=pair.repo_parts,
+        source=source,
+        repo_parts=types.RepoParts(
+            host=github_results.code_host_model.name,
+            owner=github_results.repository_model.owner,
+            name=github_results.repository_model.name,
+        ),
         github_api_key=github_api_key,
         # Already have these from stage one
         fetch_repo_data=False,
@@ -324,7 +355,7 @@ def _complete_matched_repository(
         fetch_contributor_profiles=False,
         fetch_repo_commits_count=False,
         fetch_repo_files=True,
-        existing_github_results=pair.github_results,
+        existing_github_results=github_results,
     )
 
 
@@ -602,13 +633,21 @@ def _armm_inferred_source_flow(  # noqa: C901
             repositories=list(unique_repo_parts.values()),
             database_path=database_path,
         )
+    # Repositories GitHub said do not exist (earlier batch or run) are not asked for again
+    missing_repositories_file = results_folder / MISSING_REPOSITORIES_FILE_NAME
+    missing_repositories: set[str] = set()
+    if missing_repositories_file.exists():
+        missing_repositories = set(pl.read_parquet(missing_repositories_file)["repository"])
     # Stored repositories are used as stored (README included); only new ones are fetched
     repos_to_look_up = {
-        key: parts for key, parts in unique_repo_parts.items() if key not in stored_repositories
+        key: parts
+        for key, parts in unique_repo_parts.items()
+        if key not in stored_repositories and key not in missing_repositories
     }
     print(
         f"Looking up {len(repos_to_look_up)} repositories on GitHub "
-        f"({len(stored_repositories)} more rebuilt from the database)..."
+        f"({len(stored_repositories)} more rebuilt from the database, "
+        f"{len(missing_repositories & unique_repo_parts.keys())} more known missing)..."
     )
     repository_futures = look_up_repository_task.map(
         repo_parts=list(repos_to_look_up.values()),
@@ -668,8 +707,12 @@ def _armm_inferred_source_flow(  # noqa: C901
     )
 
     # Step 4: join the results back onto the pairs
+    newly_missing: set[str] = set()
     looked_up_repositories = _gather_results(
-        list(repos_to_look_up), repository_futures, "repository lookup"
+        list(repos_to_look_up), repository_futures, "repository lookup", not_found=newly_missing
+    )
+    _append_rows_to_parquet(
+        [{"repository": key} for key in sorted(newly_missing)], missing_repositories_file
     )
     pairs = _attach_results(
         pairs,
@@ -760,16 +803,18 @@ def _armm_inferred_source_flow(  # noqa: C901
     all_matched_repositories = {_typed_repository_key(pair): pair for pair in matched_pairs}
     # Repositories rebuilt from the database keep their stored details; fresh ones get a call
     repositories_to_complete = {
-        key: pair
+        key: pair.github_results
         for key, pair in all_matched_repositories.items()
-        if key not in stored_repositories
+        if key not in stored_repositories and pair.github_results is not None
     }
     print(
         f"Getting authors and grants for {len(papers_to_complete)} of "
         f"{len(all_matched_papers)} matched papers (the rest use their stored details)..."
     )
     completed_paper_futures = complete_paper_task.map(
-        paper_pair=list(papers_to_complete.values()),
+        open_alex_results=[pair.open_alex_results for pair in papers_to_complete.values()],
+        stage_two_work=[_stage_two_work(pair) for pair in papers_to_complete.values()],
+        source=unmapped(dataset_source_name),
         open_alex_token=[next(cycled_open_alex_tokens) for _ in papers_to_complete],
         semantic_scholar_api_key=unmapped(semantic_scholar_api_key),
     )
@@ -779,14 +824,25 @@ def _armm_inferred_source_flow(  # noqa: C901
         f"repositories (the rest use their stored details)..."
     )
     completed_repository_futures = complete_repository_task.map(
-        pair=list(repositories_to_complete.values()),
+        # The README stays here; stage two does not read it
+        github_results=[
+            replace(results, repository_readme_model=None)
+            for results in repositories_to_complete.values()
+        ],
+        source=unmapped(dataset_source_name),
         github_api_key=[next(cycled_github_tokens) for _ in repositories_to_complete],
     )
-    completed_repositories = _gather_results(
-        list(repositories_to_complete),
-        completed_repository_futures,
-        "matched repository lookup",
-    )
+    completed_repositories = {
+        key: replace(
+            results,
+            repository_readme_model=repositories_to_complete[key].repository_readme_model,
+        )
+        for key, results in _gather_results(
+            list(repositories_to_complete),
+            completed_repository_futures,
+            "matched repository lookup",
+        ).items()
+    }
     # Matched repositories rebuilt from the database keep their stored results as they are
     for key, pair in all_matched_repositories.items():
         if key not in repositories_to_complete and pair.github_results is not None:
@@ -804,9 +860,12 @@ def _armm_inferred_source_flow(  # noqa: C901
         matched_pairs,
         papers={
             **stored_papers,
-            **_gather_results(
-                list(papers_to_complete), completed_paper_futures, "matched paper lookup"
-            ),
+            **{
+                doi: replace(papers_to_complete[doi], open_alex_results=results)
+                for doi, results in _gather_results(
+                    list(papers_to_complete), completed_paper_futures, "matched paper lookup"
+                ).items()
+            },
         },
         repositories=completed_repositories,
     )
@@ -834,6 +893,7 @@ def _armm_inferred_source_flow(  # noqa: C901
         "papers_reused_from_database": len(stored_papers),
         "papers_stage_two_skipped": len(all_matched_papers) - len(papers_to_complete),
         "repositories_reused_from_database": len(stored_repositories),
+        "repositories_known_missing": len(missing_repositories & unique_repo_parts.keys()),
         "repositories_stage_two_skipped": len(all_matched_repositories)
         - len(repositories_to_complete),
         **contributor_counts,
@@ -858,7 +918,6 @@ def _armm_inferred_source_flow(  # noqa: C901
             )
         else:
             stored_pairs.append(stored_pair)
-        time.sleep(0.05)
     counts["stored"] = len(stored_pairs)
 
     # Step 9: match developers and researchers (the ADAMM) and store the links
@@ -878,7 +937,6 @@ def _armm_inferred_source_flow(  # noqa: C901
                     pair=dev_researcher_result,
                     database_path=database_path,
                 )
-                time.sleep(0.05)
 
     return counts
 
@@ -983,6 +1041,12 @@ def _process_row_batches(
             if batch_counts is not None and (api := batch_counts.pop("api_stats", None)):
                 print(f"Batch {batch_index} api stats: {json.dumps(api)}")
             print(f"Batch {batch_index} counts: {batch_counts}")
+
+        except github.GitHubRateLimitAbortError as e:
+            # Leave the batch unrecorded so a rerun redoes it, and stop the whole run
+            batch_counts = None
+            print(f"Stopping the run on batch {batch_index}: {e}")
+            raise
 
         except Exception as e:
             print(f"Something went wrong processing row batch {batch_index}.")

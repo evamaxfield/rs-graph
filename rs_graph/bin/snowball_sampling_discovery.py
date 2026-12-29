@@ -27,6 +27,7 @@ from rs_graph.bin.pipeline_utils import (
     _get_github_cluster_kwargs,
     _get_open_alex_cluster_kwargs,
     _load_open_alex_tokens,
+    _raise_if_github_rate_limit_abort,
     _wrap_func_with_coiled_prefect_task,
 )
 from rs_graph.data import DATA_FILES_DIR
@@ -935,9 +936,12 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
         extended_processing=extended_processing,
     )
 
+    developer_repository_results = [dr.result() for dr in developer_repositories]
+    _raise_if_github_rate_limit_abort(developer_repository_results)
+
     print("Filtering out repositories already in the database...")
     flattened_developer_repositories = _flatten_and_check_repositories_in_db(
-        all_developer_repositories_and_errors=[dr.result() for dr in developer_repositories],
+        all_developer_repositories_and_errors=developer_repository_results,
         database_path=database_path,
         ignore_forks=ignore_forks,
         extended_processing=extended_processing,
@@ -971,12 +975,15 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
         ],
     )
 
+    enriched_repository_results = [er.result() for er in enriched_repositories]
+    _raise_if_github_rate_limit_abort(enriched_repository_results)
+
     # Replace enriched repositories back into possible combinations
     print("Replacing enriched repositories back into possible combinations...")
     possible_combinations_with_enriched_repos = (
         _replace_enriched_repositories_in_possible_combinations(
             unchecked_possible_combinations=unchecked_possible_combinations,
-            enriched_repositories=[er.result() for er in enriched_repositories],
+            enriched_repositories=enriched_repository_results,
         )
     )
 
@@ -1042,6 +1049,7 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     print("Collecting and merging article + repository processing results...")
     gathered_article_results = [uapf.result() for uapf in updated_article_processing_futures]
     gathered_repo_results = [ugf.result() for ugf in updated_github_futures]
+    _raise_if_github_rate_limit_abort(gathered_repo_results)
 
     # Merge: take article data from article results, repo data from repo results
     ready_for_storage = []
@@ -1325,6 +1333,8 @@ def snowball_sampling_discovery(
             link.author_developer_link_id: 0 for link in author_developer_link_batch
         }
 
+        batch_index = author_developer_index // author_developer_links_batch_size
+
         try:
             # Start the flow, counting this batch's API calls from a clean slate
             api_stats.take()
@@ -1349,8 +1359,13 @@ def snowball_sampling_discovery(
                 semantic_scholar_api_key=semantic_scholar_api_key,
                 extended_processing=extended_processing,
             )
-            batch_index = author_developer_index // author_developer_links_batch_size
             print(f"Batch {batch_index} api stats: {json.dumps(api_stats.take())}")
+
+        except github.GitHubRateLimitAbortError as e:
+            # Leave the batch unrecorded so a rerun redoes it, and stop the whole run
+            batch_link_counts = None
+            print(f"Stopping the run on batch {batch_index}: {e}")
+            raise
 
         except Exception as e:
             print(

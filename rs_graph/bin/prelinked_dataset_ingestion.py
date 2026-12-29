@@ -31,6 +31,7 @@ from rs_graph.bin.pipeline_utils import (
     _get_open_alex_cluster_kwargs,
     _load_elsevier_api_keys,
     _load_open_alex_tokens,
+    _raise_if_github_rate_limit_abort,
     _wrap_func_with_coiled_prefect_task,
 )
 from rs_graph.db import utils as db_utils
@@ -286,6 +287,7 @@ def _prelinked_dataset_ingestion_flow(
                 ),
             )
             stored_pairs = [f.result() for f in stored_futures]
+            _raise_if_github_rate_limit_abort(stored_pairs)
             dev_researcher_group_futures = match_devs_and_researchers_wrapped_task.map(
                 pairs=_batched_lists(stored_pairs, author_developer_matching_batch_size),
             )
@@ -360,6 +362,11 @@ def _prelinked_dataset_ingestion_flow(
                 f"({store_author_developer_links_times_described['mean']:.2f} "
                 f"+- {store_author_developer_links_times_described['std']:.2f})"
             )
+
+        except github.GitHubRateLimitAbortError as e:
+            # Leave the batch's errors uncached so a rerun redoes it, and stop the whole run
+            print(f"Stopping the run on batch {i // batch_size}: {e}")
+            raise
 
         except Exception as e:
             print("Error processing chunk, skipping storage of errors...")

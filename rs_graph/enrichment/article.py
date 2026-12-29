@@ -66,6 +66,26 @@ def _require_field(data: dict, field: str, context: str) -> Any:
 
 OPEN_ALEX_API_CALL_COUNT = 0
 
+# OpenAlex allows 30 requests per second per key; 27 leaves 10% headroom. Each key's requests
+# all come from one machine, so one throttle per process spaces them out.
+OPEN_ALEX_MAX_REQUESTS_PER_SECOND = 27
+_open_alex_next_request_time = 0.0
+_open_alex_throttle_lock = threading.Lock()
+
+
+def _wait_for_open_alex_slot() -> None:
+    """Block until this thread's turn, so the process stays under the per-key request rate."""
+    global _open_alex_next_request_time
+    with _open_alex_throttle_lock:
+        now = time.monotonic()
+        wait = _open_alex_next_request_time - now
+        _open_alex_next_request_time = max(now, _open_alex_next_request_time) + (
+            1 / OPEN_ALEX_MAX_REQUESTS_PER_SECOND
+        )
+    if wait > 0:
+        time.sleep(wait)
+
+
 # pyalex (0.20) exposes no request-timeout config and uses requests with no
 # timeout, so a stalled OpenAlex connection blocks the worker thread forever
 # (its retries only fire on HTTP error codes, never on a read that never
@@ -215,8 +235,8 @@ def _increment_call_count_and_check() -> None:
     # Increment count
     OPEN_ALEX_API_CALL_COUNT += 1
 
-    # Sleep for 0.05 seconds to stay within rate limit of 100 requests per second
-    time.sleep(0.05)
+    # Space requests out to stay within the rate limit
+    _wait_for_open_alex_slot()
 
 
 #######################################################################################

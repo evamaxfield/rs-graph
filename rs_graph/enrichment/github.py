@@ -7,20 +7,17 @@ import socket
 import threading
 import time
 import traceback
-from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from typing import Any
 from urllib.error import HTTPError
 
-import backoff
 import requests
 from cachetools import LRUCache, cached
 from cachetools.keys import hashkey
 from dataclasses_json import DataClassJsonMixin
 from dotenv import load_dotenv
-from fastcore.net import HTTP403ForbiddenError  # type: ignore[import-not-found,attr-defined]
 from ghapi.all import GhApi, paged
 
 from .. import types
@@ -48,6 +45,12 @@ GITHUB_SOCKET_TIMEOUT_SECONDS = 60
 # (distinct-account) tokens, not by this sleep.
 GITHUB_API_SLEEP_SECONDS = 0.1
 
+# On a rate limit, wait at least this long (or what GitHub asks for) and retry, up to this
+# many tries; a wait over the max means something is really wrong, so the run stops
+GITHUB_RATE_LIMIT_WAIT_SECONDS = 60
+GITHUB_RATE_LIMIT_MAX_WAIT_SECONDS = 20 * 60
+GITHUB_RATE_LIMIT_TRIES = 3
+
 
 @dataclass
 class RepoContributorInfoSimple(DataClassJsonMixin):
@@ -64,24 +67,44 @@ class RepoContributorInfo(DataClassJsonMixin):
     email: str | None
 
 
+class GitHubRateLimitAbortError(Exception):
+    """GitHub asked for a wait too long to sit out; the whole run should stop."""
+
+
+def _rate_limit_wait_seconds(headers: Any) -> float:
+    """Return the wait: `retry-after`, else the reset time if out of requests, at least 60 s."""
+    wait = float(GITHUB_RATE_LIMIT_WAIT_SECONDS)
+    if headers.get("retry-after"):
+        wait = max(wait, float(headers["retry-after"]))
+    elif headers.get("x-ratelimit-remaining") == "0" and headers.get("x-ratelimit-reset"):
+        wait = max(wait, float(headers["x-ratelimit-reset"]) - time.time())
+    return wait
+
+
 class _CountingGhApi(GhApi):
-    """A GhApi that counts every request and its failures in api_stats."""
+    """A GhApi that counts every request and its failures, and waits out rate limits."""
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        api_stats.record("github", "requests")
-        try:
-            return super().__call__(*args, **kwargs)
-        except HTTPError as error:
-            api_stats.record_status("github", error.code, str(error.msg))
-            raise
-        except Exception:
-            api_stats.record("github", "other_error")
-            raise
-
-
-def _count_github_retry(details: Mapping[str, Any]) -> None:
-    """Count a backoff retry of a GitHub call."""
-    api_stats.record("github", "retries")
+        for attempt in range(1, GITHUB_RATE_LIMIT_TRIES + 1):
+            api_stats.record("github", "requests")
+            try:
+                return super().__call__(*args, **kwargs)
+            except HTTPError as error:
+                kind = api_stats.record_status("github", error.code, str(error.msg))
+                if kind not in ("rate_limited", "secondary_limit"):
+                    raise
+                wait = _rate_limit_wait_seconds(error.headers)
+                if wait > GITHUB_RATE_LIMIT_MAX_WAIT_SECONDS:
+                    raise GitHubRateLimitAbortError(
+                        f"GitHub asked to wait {wait:.0f} s ({kind}); stopping the run"
+                    ) from error
+                if attempt == GITHUB_RATE_LIMIT_TRIES:
+                    raise
+                api_stats.record("github", "retries")
+                time.sleep(wait)
+            except Exception:
+                api_stats.record("github", "other_error")
+                raise
 
 
 def _setup_gh_api(github_api_key: str | None = None) -> GhApi:
@@ -101,12 +124,6 @@ def _setup_gh_api(github_api_key: str | None = None) -> GhApi:
     return api
 
 
-@backoff.on_exception(  # type: ignore[misc]
-    backoff.expo,
-    (HTTP403ForbiddenError),
-    max_time=16,
-    on_backoff=_count_github_retry,
-)
 @cached(  # type: ignore[misc]
     cache=LRUCache(maxsize=2**12),
     key=lambda login, **kwargs: hashkey(login),  # Only cache by login
@@ -133,12 +150,6 @@ def _get_user_info_from_login(
     )
 
 
-@backoff.on_exception(
-    backoff.expo,
-    (HTTP403ForbiddenError),
-    max_time=16,
-    on_backoff=_count_github_retry,
-)
 def get_repo_contributors(
     repo_parts: types.RepoParts | None,
     github_api_key: str | None = None,
@@ -273,6 +284,9 @@ def process_github_repo(  # noqa: C901
                 # Decode the content
                 repo_readme = base64.b64decode(repo_readme_response["content"]).decode("utf-8")
 
+            except GitHubRateLimitAbortError:
+                raise
+
             except Exception:
                 repo_readme = None
 
@@ -349,6 +363,9 @@ def process_github_repo(  # noqa: C901
                 else:
                     commits_count = None
 
+            except GitHubRateLimitAbortError:
+                raise
+
             except Exception:
                 processed_at_sha = None
                 commits_count = None
@@ -419,6 +436,9 @@ def process_github_repo(  # noqa: C901
                             bytes_of_code=file.get("size", 0),
                         )
                     )
+
+            except GitHubRateLimitAbortError:
+                raise
 
             except Exception as e:
                 # Ignore the error if the tree cannot be fetched
