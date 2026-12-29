@@ -496,6 +496,7 @@ def _armm_inferred_source_flow(  # noqa: C901
     dataset_source_name: str,
     results_folder: Path,
     article_repository_matching_batch_size: int,
+    author_developer_matching_batch_size: int,
     gpu_workers: int,
     database_path: str | None,
     use_coiled: bool,
@@ -554,7 +555,7 @@ def _armm_inferred_source_flow(  # noqa: C901
         coiled_kwargs=github_cluster_kwargs,
     )
     match_devs_and_researchers_task = _wrap_func_with_coiled_prefect_task(
-        entity_matching.match_devs_and_researchers,
+        entity_matching.match_devs_and_researchers_batch,
         coiled_func_name="gpu_cluster",
         coiled_kwargs=gpu_cluster_kwargs,
     )
@@ -859,20 +860,25 @@ def _armm_inferred_source_flow(  # noqa: C901
 
     # Step 9: match developers and researchers (the ADAMM) and store the links
     print("Matching developers and researchers...")
-    dev_researcher_futures = match_devs_and_researchers_task.map(pair=stored_pairs)
+    dev_researcher_futures = match_devs_and_researchers_task.map(
+        pairs=[
+            list(group)
+            for group in itertools.batched(stored_pairs, author_developer_matching_batch_size)
+        ],
+    )
     for future in dev_researcher_futures:
-        dev_researcher_result = future.result()
-        if isinstance(dev_researcher_result, types.ErrorResult):
-            print(
-                f"Error matching dev-researcher link for {dev_researcher_result.identifier}: "
-                f"{dev_researcher_result.error}"
-            )
-        else:
-            db_utils.store_dev_researcher_em_links(
-                pair=dev_researcher_result,
-                database_path=database_path,
-            )
-            time.sleep(0.05)
+        for dev_researcher_result in future.result():
+            if isinstance(dev_researcher_result, types.ErrorResult):
+                print(
+                    "Error matching dev-researcher link for "
+                    f"{dev_researcher_result.identifier}: {dev_researcher_result.error}"
+                )
+            else:
+                db_utils.store_dev_researcher_em_links(
+                    pair=dev_researcher_result,
+                    database_path=database_path,
+                )
+                time.sleep(0.05)
 
     return counts
 
@@ -944,6 +950,7 @@ def _process_row_batches(
     results_folder: Path,
     processed_rows_file: Path,
     article_repository_matching_batch_size: int,
+    author_developer_matching_batch_size: int,
     gpu_workers: int,
     database_path: str | None,
     use_coiled: bool,
@@ -963,6 +970,7 @@ def _process_row_batches(
                 dataset_source_name=dataset_source_name,
                 results_folder=results_folder,
                 article_repository_matching_batch_size=article_repository_matching_batch_size,
+                author_developer_matching_batch_size=author_developer_matching_batch_size,
                 gpu_workers=gpu_workers,
                 database_path=database_path,
                 use_coiled=use_coiled,
@@ -1016,6 +1024,7 @@ def ingest(
     ),
     batch_size: int = 500,
     article_repository_matching_batch_size: int = 32,
+    author_developer_matching_batch_size: int = 32,
     gpu_workers: int = 1,
     use_coiled: bool = False,
     coiled_region: str = "us-west-2",
@@ -1075,6 +1084,7 @@ def ingest(
     print(f"Use Coiled: {use_coiled}")
     print(f"Coiled Region: {coiled_region}")
     print(f"GPU Workers: {gpu_workers}")
+    print(f"Author-Developer Matching Batch Size: {author_developer_matching_batch_size}")
     print(f"GitHub Token Count: {len(cycled_github_tokens)}")
     print(f"Open Alex Token Count: {len(open_alex_tokens)}")
     print("-" * 80)
@@ -1102,6 +1112,7 @@ def ingest(
             results_folder=results_folder,
             processed_rows_file=processed_rows_file,
             article_repository_matching_batch_size=article_repository_matching_batch_size,
+            author_developer_matching_batch_size=author_developer_matching_batch_size,
             gpu_workers=gpu_workers,
             database_path=database_path,
             use_coiled=use_coiled,

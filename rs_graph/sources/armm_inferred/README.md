@@ -94,7 +94,9 @@ once in each), the flow does:
    empty ones, and gets no call. Then one profile lookup per unique contributor login in the
    batch, skipping developer accounts the database already holds.
 8. Store each match with its confidence (`db_utils.store_full_details`).
-9. Match developers and researchers (the ADAMM) and store the links.
+9. Match developers and researchers (the ADAMM) and store the links. Pairs go to the
+   `gpu_cluster` in groups of `--author-developer-matching-batch-size` (32 by default), and
+   each group is scored in one model call.
 10. Record the batch's rows in the processed-rows cache, so a rerun skips them. A batch is
     recorded even when it raised an error (as in the snowball sampling pipeline), but not when
     Ctrl+C stopped it, so it is redone.
