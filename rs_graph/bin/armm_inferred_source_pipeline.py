@@ -40,6 +40,7 @@ from rs_graph.bin.pipeline_utils import (
     DEFAULT_GITHUB_TOKENS_FILE,
     DEFAULT_OPEN_ALEX_TOKENS_FILE,
     _append_rows_to_parquet,
+    _batched_lists,
     _close_coiled_clusters,
     _get_basic_gpu_cluster_config,
     _get_small_cpu_api_cluster,
@@ -703,9 +704,7 @@ def _armm_inferred_source_flow(  # noqa: C901
     ]
 
     print(f"Scoring {len(scorable_pairs)} article-repository pairs...")
-    pair_batches = list(
-        itertools.batched(scorable_pairs, article_repository_matching_batch_size)
-    )
+    pair_batches = _batched_lists(scorable_pairs, article_repository_matching_batch_size)
     prediction_futures = predict_task.map(
         inference_ready_pairs=[[prep for _, prep in batch] for batch in pair_batches],
     )
@@ -861,10 +860,7 @@ def _armm_inferred_source_flow(  # noqa: C901
     # Step 9: match developers and researchers (the ADAMM) and store the links
     print("Matching developers and researchers...")
     dev_researcher_futures = match_devs_and_researchers_task.map(
-        pairs=[
-            list(group)
-            for group in itertools.batched(stored_pairs, author_developer_matching_batch_size)
-        ],
+        pairs=_batched_lists(stored_pairs, author_developer_matching_batch_size),
     )
     for future in dev_researcher_futures:
         for dev_researcher_result in future.result():

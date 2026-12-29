@@ -21,6 +21,7 @@ from rs_graph import types
 from rs_graph.bin.pipeline_utils import (
     DEFAULT_GITHUB_TOKENS_FILE,
     DEFAULT_OPEN_ALEX_TOKENS_FILE,
+    _batched_lists,
     _get_basic_gpu_cluster_config,
     _get_small_cpu_api_cluster,
     _load_open_alex_tokens,
@@ -816,6 +817,7 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     article_respository_allowed_datetime_difference_negative_td: timedelta,
     article_respository_allowed_datetime_difference_positive_td: timedelta,
     article_repository_matching_batch_size: int,
+    author_developer_matching_batch_size: int,
     ignore_forks: bool,
     ignorable_doi_spans: list[str],
     database_path: str,
@@ -894,7 +896,7 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
         ),
     )
     match_devs_and_researchers_wrapped_task = _wrap_func_with_coiled_prefect_task(
-        entity_matching.match_devs_and_researchers,
+        entity_matching.match_devs_and_researchers_batch,
         coiled_func_name="gpu_cluster",
         coiled_kwargs=_get_basic_gpu_cluster_config(
             use_coiled=use_coiled,
@@ -1122,12 +1124,14 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     # Match devs and researchers
     print("Matching developers and researchers...")
     dev_researcher_futures = match_devs_and_researchers_wrapped_task.map(
-        pair=stored_pairs,
+        pairs=_batched_lists(stored_pairs, author_developer_matching_batch_size),
     )
 
     # Store the dev-researcher links
     print("Storing developer-researcher links...")
-    gathered_dev_researcher_futures = [drf.result() for drf in dev_researcher_futures]
+    gathered_dev_researcher_futures = [
+        result for future in dev_researcher_futures for result in future.result()
+    ]
     stored_dev_researchers = []
     for drf in gathered_dev_researcher_futures:
         if isinstance(drf, types.ErrorResult):
@@ -1190,6 +1194,7 @@ def snowball_sampling_discovery(
     article_repository_allowed_datetime_difference_negative: str = "73 days",
     author_developer_links_batch_size: int = 24,
     article_repository_matching_batch_size: int = 32,
+    author_developer_matching_batch_size: int = 32,
     ignore_forks: bool = True,
     ignorable_doi_spans: list[str] = ignorable_doi_spans_default,
     use_coiled: bool = False,
@@ -1259,6 +1264,7 @@ def snowball_sampling_discovery(
     print(f"Coiled Region: {coiled_region}")
     print(f"GitHub Token Count: {n_github_tokens}")
     print(f"Open Alex Token Count: {n_open_alex_tokens}")
+    print(f"Author-Developer Matching Batch Size: {author_developer_matching_batch_size}")
     print(f"Extended Processing: {extended_processing}")
     print("-" * 80)
 
@@ -1340,6 +1346,7 @@ def snowball_sampling_discovery(
                     article_respository_allowed_datetime_difference_positive_td
                 ),
                 article_repository_matching_batch_size=article_repository_matching_batch_size,
+                author_developer_matching_batch_size=author_developer_matching_batch_size,
                 ignore_forks=ignore_forks,
                 ignorable_doi_spans=ignorable_doi_spans,
                 database_path=database_path,

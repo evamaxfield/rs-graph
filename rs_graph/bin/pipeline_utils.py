@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 
+import itertools
 import math
 from collections.abc import Callable
 from pathlib import Path
@@ -30,6 +31,11 @@ def _append_rows_to_parquet(rows: list[dict], path: Path) -> None:
     if path.exists():
         new_rows = pl.concat([pl.read_parquet(path), new_rows], how="vertical_relaxed")
     new_rows.write_parquet(path)
+
+
+def _batched_lists[T](items: list[T], size: int) -> list[list[T]]:
+    """Split items into consecutive lists of at most size items."""
+    return [list(group) for group in itertools.batched(items, size)]
 
 
 def _get_small_cpu_api_cluster(

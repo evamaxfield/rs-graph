@@ -24,6 +24,7 @@ from rs_graph.bin.pipeline_utils import (
     DEFAULT_GITHUB_TOKENS_FILE,
     DEFAULT_OPEN_ALEX_TOKENS_FILE,
     DEFAULT_RESULTS_DIR,
+    _batched_lists,
     _get_basic_gpu_cluster_config,
     _get_small_cpu_api_cluster,
     _load_elsevier_api_keys,
@@ -155,6 +156,7 @@ def _prelinked_dataset_ingestion_flow(
     use_coiled: bool,
     coiled_region: str,
     batch_size: int,
+    author_developer_matching_batch_size: int,
     errored_store_path: Path,
     filter_prior_errors: bool,
     errors_cache_file: Path,
@@ -179,6 +181,7 @@ def _prelinked_dataset_ingestion_flow(
     print(f"Use Coiled: {use_coiled}")
     print(f"Coiled Region: {coiled_region}")
     print(f"Batch Size: {batch_size}")
+    print(f"Author-Developer Matching Batch Size: {author_developer_matching_batch_size}")
     print(f"GitHub Token Count: {n_github_tokens}")
     print(f"Open Alex Token Count: {n_open_alex_tokens}")
     print(f"Elsevier API Key Count: {len(elsevier_api_keys)}")
@@ -278,19 +281,23 @@ def _prelinked_dataset_ingestion_flow(
 
             # Match devs and researchers
             match_devs_and_researchers_wrapped_task = _wrap_func_with_coiled_prefect_task(
-                entity_matching.match_devs_and_researchers,
+                entity_matching.match_devs_and_researchers_batch,
                 coiled_kwargs=_get_basic_gpu_cluster_config(
                     use_coiled=use_coiled,
                     coiled_region=coiled_region,
                 ),
             )
-            dev_researcher_futures = match_devs_and_researchers_wrapped_task.map(
-                pair=stored_futures,
+            stored_pairs = [f.result() for f in stored_futures]
+            dev_researcher_group_futures = match_devs_and_researchers_wrapped_task.map(
+                pairs=_batched_lists(stored_pairs, author_developer_matching_batch_size),
             )
+            dev_researcher_results = [
+                result for future in dev_researcher_group_futures for result in future.result()
+            ]
 
             # Store the dev-researcher links
             stored_dev_researcher_futures = db_utils.store_dev_researcher_em_links_task.map(
-                pair=dev_researcher_futures,
+                pair=dev_researcher_results,
                 database_path=unmapped(database_path),
             )
 
@@ -435,6 +442,7 @@ def prelinked_dataset_ingestion(
     open_alex_tokens_file: str = DEFAULT_OPEN_ALEX_TOKENS_FILE,
     elsevier_api_keys_file: str = DEFAULT_ELSEVIER_API_KEYS_FILE,
     batch_size: int = 50,
+    author_developer_matching_batch_size: int = 32,
     filter_prior_errors: bool = True,
     errors_cache_file: Path = DEFAULT_ERRORS_CACHE_FILE,
 ) -> None:
@@ -486,6 +494,7 @@ def prelinked_dataset_ingestion(
         use_coiled=use_coiled,
         coiled_region=coiled_region,
         batch_size=batch_size,
+        author_developer_matching_batch_size=author_developer_matching_batch_size,
         errored_store_path=errored_store_path,
         filter_prior_errors=filter_prior_errors,
         errors_cache_file=errors_cache_file,
