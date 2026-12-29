@@ -48,7 +48,8 @@ def _get_small_cpu_api_cluster(
     return {
         "keepalive": keepalive,
         "vm_type": "t4g.xlarge",
-        "n_workers": math.ceil(n_workers / 4),
+        # Fixed [min, max] fleet: a single number let Coiled shut idle workers down for good
+        "n_workers": [math.ceil(n_workers / 4)] * 2,
         "threads_per_worker": 4,  # t4g.xlarge has 4 vCPUs, so we can use all of them
         "spot_policy": "spot_with_fallback",
         "local": not use_coiled,
