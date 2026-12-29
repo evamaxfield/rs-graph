@@ -26,6 +26,7 @@ from tqdm import tqdm
 
 from rs_graph import types
 from rs_graph.bin.pipeline_utils import (
+    CPU_THREADS_PER_MACHINE,
     _get_small_cpu_api_cluster,
     _wrap_func_with_coiled_prefect_task,
 )
@@ -777,7 +778,8 @@ def _used_software_extraction_flow(
         _extract_repo_imports_and_deps,
         coiled_func_name="extract_repo_imports_and_deps",
         coiled_kwargs=_get_small_cpu_api_cluster(
-            n_workers=coiled_workers,
+            concurrent_tasks=coiled_workers,
+            threads_per_machine=CPU_THREADS_PER_MACHINE,
             use_coiled=use_coiled,
             coiled_region=coiled_region,
         ),

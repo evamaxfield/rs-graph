@@ -15,6 +15,7 @@ Two commands:
 """
 
 import itertools
+import json
 import os
 import pickle
 import signal
@@ -43,7 +44,8 @@ from rs_graph.bin.pipeline_utils import (
     _batched_lists,
     _close_coiled_clusters,
     _get_basic_gpu_cluster_config,
-    _get_small_cpu_api_cluster,
+    _get_github_cluster_kwargs,
+    _get_open_alex_cluster_kwargs,
     _load_open_alex_tokens,
     _wrap_func_with_coiled_prefect_task,
 )
@@ -57,7 +59,7 @@ from rs_graph.db import models as db_models
 from rs_graph.db import utils as db_utils
 from rs_graph.enrichment import article, entity_matching, github
 from rs_graph.sources.armm_inferred import extract, sources
-from rs_graph.utils import code_host_parsing
+from rs_graph.utils import api_stats, code_host_parsing
 
 ###############################################################################
 
@@ -426,12 +428,8 @@ def _get_cluster_kwargs(
 ) -> tuple[dict, dict, dict]:
     """Return the OpenAlex, GitHub and GPU cluster settings, as in the snowball pipeline."""
     return (
-        _get_small_cpu_api_cluster(
-            n_workers=n_open_alex_tokens, use_coiled=use_coiled, coiled_region=coiled_region
-        ),
-        _get_small_cpu_api_cluster(
-            n_workers=n_github_tokens, use_coiled=use_coiled, coiled_region=coiled_region
-        ),
+        _get_open_alex_cluster_kwargs(n_open_alex_tokens, use_coiled, coiled_region),
+        _get_github_cluster_kwargs(n_github_tokens, use_coiled, coiled_region),
         _get_basic_gpu_cluster_config(
             use_coiled=use_coiled, coiled_region=coiled_region, n_workers=gpu_workers
         ),
@@ -505,7 +503,7 @@ def _armm_inferred_source_flow(  # noqa: C901
     cycled_github_tokens: GitHubTokensCycler,
     open_alex_tokens: list[str],
     semantic_scholar_api_key: str,
-) -> dict[str, int] | None:
+) -> dict[str, Any] | None:
     """Run one batch of rows; return the step counts, or None if stopped early.
 
     With no `database_path` this is a dry run: it skips both database checks, the storage and
@@ -514,6 +512,9 @@ def _armm_inferred_source_flow(  # noqa: C901
     n_github_tokens = len(cycled_github_tokens)
     cycled_open_alex_tokens = itertools.cycle(open_alex_tokens)
     n_open_alex_tokens = len(open_alex_tokens)
+
+    # Count this batch's API calls from a clean slate
+    api_stats.take()
 
     # Preconstruct all wrapped tasks, on the same clusters as the snowball sampling pipeline
     open_alex_cluster_kwargs, github_cluster_kwargs, gpu_cluster_kwargs = _get_cluster_kwargs(
@@ -678,6 +679,7 @@ def _armm_inferred_source_flow(  # noqa: C901
         },
         repositories={**stored_repositories, **looked_up_repositories},
     )
+    lookup_api_stats = api_stats.take()
 
     if _shutdown_requested.is_set():
         print("Shutdown requested — exiting before matching.")
@@ -808,6 +810,7 @@ def _armm_inferred_source_flow(  # noqa: C901
         },
         repositories=completed_repositories,
     )
+    details_api_stats = api_stats.take()
 
     # Check for graceful shutdown before the results and storage are written
     if _shutdown_requested.is_set():
@@ -835,6 +838,7 @@ def _armm_inferred_source_flow(  # noqa: C901
         - len(repositories_to_complete),
         **contributor_counts,
         "stored": 0,
+        "api_stats": {"lookup": lookup_api_stats, "details": details_api_stats},
     }
     if database_path is None:
         return counts
@@ -957,7 +961,7 @@ def _process_row_batches(
 ) -> None:
     """Run the flow over each batch of rows, recording the batch as processed afterwards."""
     for batch_index, row_batch in enumerate(tqdm(row_batches, desc="Row Batches")):
-        batch_counts: dict[str, int] | None = {}
+        batch_counts: dict[str, Any] | None = {}
 
         try:
             # Start the flow
@@ -975,6 +979,9 @@ def _process_row_batches(
                 open_alex_tokens=open_alex_tokens,
                 semantic_scholar_api_key=semantic_scholar_api_key,
             )
+            # Print the API stats on their own line, as JSON the timing script can parse
+            if batch_counts is not None and (api := batch_counts.pop("api_stats", None)):
+                print(f"Batch {batch_index} api stats: {json.dumps(api)}")
             print(f"Batch {batch_index} counts: {batch_counts}")
 
         except Exception as e:

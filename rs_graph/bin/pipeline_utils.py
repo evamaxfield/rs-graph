@@ -11,6 +11,8 @@ import polars as pl
 import yaml
 from prefect import Task, task
 
+from rs_graph.utils import api_stats
+
 ###############################################################################
 
 DEFAULT_RESULTS_DIR = Path("processing-results")
@@ -18,6 +20,13 @@ DEFAULT_GITHUB_TOKENS_FILE = ".github-tokens.yml"
 DEFAULT_OPEN_ALEX_TOKENS_FILE = ".open-alex-tokens.yml"
 DEFAULT_ELSEVIER_API_KEYS_FILE = ".elsevier-api-keys.yml"
 DEFAULT_ERRORS_CACHE_FILE = DEFAULT_RESULTS_DIR / "errors-cache.parquet"
+
+# t4g.xlarge has 4 vCPUs: 2 threads each for I/O-bound API calls, 1 each for CPU-bound work
+API_THREADS_PER_MACHINE = 8
+CPU_THREADS_PER_MACHINE = 4
+# OpenAlex allows 30 requests per second per key; step toward 27 after measuring
+OPEN_ALEX_CONCURRENT_REQUESTS_PER_KEY = 16
+GITHUB_CONCURRENT_REQUESTS_PER_TOKEN = 3
 
 ###############################################################################
 
@@ -39,18 +48,19 @@ def _batched_lists[T](items: list[T], size: int) -> list[list[T]]:
 
 
 def _get_small_cpu_api_cluster(
-    n_workers: int,
+    concurrent_tasks: int,
     use_coiled: bool,
     coiled_region: str,
     keepalive: str = "5m",
     host_setup_script: str | None = None,
+    threads_per_machine: int = API_THREADS_PER_MACHINE,
 ) -> dict:
     return {
         "keepalive": keepalive,
         "vm_type": "t4g.xlarge",
         # Fixed [min, max] fleet: a single number let Coiled shut idle workers down for good
-        "n_workers": [math.ceil(n_workers / 4)] * 2,
-        "threads_per_worker": 4,  # t4g.xlarge has 4 vCPUs, so we can use all of them
+        "n_workers": [math.ceil(concurrent_tasks / threads_per_machine)] * 2,
+        "threads_per_worker": threads_per_machine,
         "spot_policy": "spot_with_fallback",
         "local": not use_coiled,
         "region": coiled_region,
@@ -58,6 +68,28 @@ def _get_small_cpu_api_cluster(
             "host_setup_script": host_setup_script,
         },
     }
+
+
+def _get_open_alex_cluster_kwargs(
+    n_open_alex_tokens: int, use_coiled: bool, coiled_region: str
+) -> dict:
+    """Size the OpenAlex cluster for OPEN_ALEX_CONCURRENT_REQUESTS_PER_KEY requests per key."""
+    return _get_small_cpu_api_cluster(
+        concurrent_tasks=n_open_alex_tokens * OPEN_ALEX_CONCURRENT_REQUESTS_PER_KEY,
+        use_coiled=use_coiled,
+        coiled_region=coiled_region,
+    )
+
+
+def _get_github_cluster_kwargs(
+    n_github_tokens: int, use_coiled: bool, coiled_region: str
+) -> dict:
+    """Size the GitHub cluster for GITHUB_CONCURRENT_REQUESTS_PER_TOKEN requests per token."""
+    return _get_small_cpu_api_cluster(
+        concurrent_tasks=n_github_tokens * GITHUB_CONCURRENT_REQUESTS_PER_TOKEN,
+        use_coiled=use_coiled,
+        coiled_region=coiled_region,
+    )
 
 
 def _get_basic_gpu_cluster_config(
@@ -147,9 +179,16 @@ def _wrap_func_with_coiled_prefect_task(
         environ=environ,
     )
     def coiled_func(*args, **kwargs):
-        return func(*args, **kwargs)
+        # Count this task's API calls on the worker and send them back with the result
+        with api_stats.collect() as stats:
+            return func(*args, **kwargs), stats
 
     _COILED_FUNCTIONS.append(coiled_func)
+
+    def _run_and_keep_api_stats(*args, **kwargs):
+        result, stats = coiled_func(*args, **kwargs)
+        api_stats.merge(stats)
+        return result
 
     @task(
         **prefect_kwargs,
@@ -158,7 +197,7 @@ def _wrap_func_with_coiled_prefect_task(
         timeout_seconds=timeout_seconds,
     )
     def normal_task(*args, **kwargs):
-        return coiled_func(*args, **kwargs)
+        return _run_and_keep_api_stats(*args, **kwargs)
 
     if warmup_timeout_seconds is not None:
 
@@ -169,7 +208,7 @@ def _wrap_func_with_coiled_prefect_task(
             timeout_seconds=warmup_timeout_seconds,
         )
         def warmup_task(*args, **kwargs):
-            return coiled_func(*args, **kwargs)
+            return _run_and_keep_api_stats(*args, **kwargs)
 
         return warmup_task, normal_task
 

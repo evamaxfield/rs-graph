@@ -7,9 +7,12 @@ import socket
 import threading
 import time
 import traceback
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
+from typing import Any
+from urllib.error import HTTPError
 
 import backoff
 import requests
@@ -22,6 +25,7 @@ from ghapi.all import GhApi, paged
 
 from .. import types
 from ..db import models as db_models
+from ..utils import api_stats
 from ..utils.github_token_names import github_token_name
 
 ###############################################################################
@@ -60,6 +64,26 @@ class RepoContributorInfo(DataClassJsonMixin):
     email: str | None
 
 
+class _CountingGhApi(GhApi):
+    """A GhApi that counts every request and its failures in api_stats."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        api_stats.record("github", "requests")
+        try:
+            return super().__call__(*args, **kwargs)
+        except HTTPError as error:
+            api_stats.record_status("github", error.code, str(error.msg))
+            raise
+        except Exception:
+            api_stats.record("github", "other_error")
+            raise
+
+
+def _count_github_retry(details: Mapping[str, Any]) -> None:
+    """Count a backoff retry of a GitHub call."""
+    api_stats.record("github", "retries")
+
+
 def _setup_gh_api(github_api_key: str | None = None) -> GhApi:
     """Create a GitHub API object."""
     # Bound every subsequent (blocking, urllib-backed) GitHub request so a
@@ -68,11 +92,11 @@ def _setup_gh_api(github_api_key: str | None = None) -> GhApi:
 
     # Setup API
     if github_api_key:
-        api = GhApi(token=github_api_key)
+        api = _CountingGhApi(token=github_api_key)
     else:
         # Load env
         load_dotenv()
-        api = GhApi()
+        api = _CountingGhApi()
 
     return api
 
@@ -81,6 +105,7 @@ def _setup_gh_api(github_api_key: str | None = None) -> GhApi:
     backoff.expo,
     (HTTP403ForbiddenError),
     max_time=16,
+    on_backoff=_count_github_retry,
 )
 @cached(  # type: ignore[misc]
     cache=LRUCache(maxsize=2**12),
@@ -112,6 +137,7 @@ def _get_user_info_from_login(
     backoff.expo,
     (HTTP403ForbiddenError),
     max_time=16,
+    on_backoff=_count_github_retry,
 )
 def get_repo_contributors(
     repo_parts: types.RepoParts | None,
@@ -302,6 +328,7 @@ def process_github_repo(  # noqa: C901
                     headers=(
                         {"Authorization": f"Bearer {github_api_key}"} if github_api_key else {}
                     ),
+                    hooks=api_stats.count_responses("github"),
                 )
 
                 # Raise for status

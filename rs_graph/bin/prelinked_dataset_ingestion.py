@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 import itertools
+import json
 import math
 import os
 import time
@@ -26,7 +27,8 @@ from rs_graph.bin.pipeline_utils import (
     DEFAULT_RESULTS_DIR,
     _batched_lists,
     _get_basic_gpu_cluster_config,
-    _get_small_cpu_api_cluster,
+    _get_github_cluster_kwargs,
+    _get_open_alex_cluster_kwargs,
     _load_elsevier_api_keys,
     _load_open_alex_tokens,
     _wrap_func_with_coiled_prefect_task,
@@ -34,7 +36,7 @@ from rs_graph.bin.pipeline_utils import (
 from rs_graph.db import utils as db_utils
 from rs_graph.enrichment import article, entity_matching, github
 from rs_graph.sources import joss, plos, proto, pwc, softcite_2025, softwarex
-from rs_graph.utils import code_host_parsing
+from rs_graph.utils import api_stats, code_host_parsing
 
 ###############################################################################
 
@@ -239,16 +241,14 @@ def _prelinked_dataset_ingestion_flow(
 
         # Handle any timeouts and such
         try:
+            # Count this batch's API calls from a clean slate
+            api_stats.take()
+
             # Process open alex
             process_article_wrapped_task = _wrap_func_with_coiled_prefect_task(
                 article.process_article_task,
-                coiled_kwargs=_get_small_cpu_api_cluster(
-                    # TODO:
-                    # Hardcoded to 10 workers for now since I know it can handle that
-                    # In the future, should be based on number of tokens
-                    n_workers=10,
-                    use_coiled=use_coiled,
-                    coiled_region=coiled_region,
+                coiled_kwargs=_get_open_alex_cluster_kwargs(
+                    n_open_alex_tokens, use_coiled, coiled_region
                 ),
             )
             article_processing_futures = process_article_wrapped_task.map(
@@ -260,10 +260,8 @@ def _prelinked_dataset_ingestion_flow(
             # Process github
             process_github_wrapped_task = _wrap_func_with_coiled_prefect_task(
                 github.process_github_repo_task,
-                coiled_kwargs=_get_small_cpu_api_cluster(
-                    n_workers=n_github_tokens,
-                    use_coiled=use_coiled,
-                    coiled_region=coiled_region,
+                coiled_kwargs=_get_github_cluster_kwargs(
+                    n_github_tokens, use_coiled, coiled_region
                 ),
             )
             github_futures = process_github_wrapped_task.map(
@@ -312,6 +310,8 @@ def _prelinked_dataset_ingestion_flow(
                 processing_times=processing_times,
                 errors_cache_file=errors_cache_file,
             )
+
+            print(f"Batch {i // batch_size} api stats: {json.dumps(api_stats.take())}")
 
             # Log "{median} ({mean} +- {std})" for each processing time
             open_alex_processing_times_described = pd.Series(

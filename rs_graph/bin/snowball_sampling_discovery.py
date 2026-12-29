@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 import itertools
+import json
 import os
 import signal
 import threading
@@ -23,7 +24,8 @@ from rs_graph.bin.pipeline_utils import (
     DEFAULT_OPEN_ALEX_TOKENS_FILE,
     _batched_lists,
     _get_basic_gpu_cluster_config,
-    _get_small_cpu_api_cluster,
+    _get_github_cluster_kwargs,
+    _get_open_alex_cluster_kwargs,
     _load_open_alex_tokens,
     _wrap_func_with_coiled_prefect_task,
 )
@@ -31,6 +33,7 @@ from rs_graph.data import DATA_FILES_DIR
 from rs_graph.db import models as db_models
 from rs_graph.db import utils as db_utils
 from rs_graph.enrichment import article, entity_matching, github
+from rs_graph.utils import api_stats
 from rs_graph.utils.dt_and_td import parse_timedelta
 
 ###############################################################################
@@ -837,33 +840,29 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     # Get the number of open alex tokens
     n_open_alex_tokens = len(open_alex_tokens)
 
+    # Build each API cluster's settings once, so every task on a cluster shares them
+    open_alex_cluster_kwargs = _get_open_alex_cluster_kwargs(
+        n_open_alex_tokens, use_coiled, coiled_region
+    )
+    github_cluster_kwargs = _get_github_cluster_kwargs(
+        n_github_tokens, use_coiled, coiled_region
+    )
+
     # Preconstruct all wrapped tasks
     wrapped_get_articles_for_researcher = _wrap_func_with_coiled_prefect_task(
         _get_author_articles_for_researcher,
         coiled_func_name="open_alex_cluster",
-        coiled_kwargs=_get_small_cpu_api_cluster(
-            n_workers=7,
-            use_coiled=use_coiled,
-            coiled_region=coiled_region,
-        ),
+        coiled_kwargs=open_alex_cluster_kwargs,
     )
     wrapped_get_repositories_for_developer = _wrap_func_with_coiled_prefect_task(
         _get_developer_repositories_for_developer,
         coiled_func_name="github_cluster",
-        coiled_kwargs=_get_small_cpu_api_cluster(
-            n_workers=n_github_tokens,
-            use_coiled=use_coiled,
-            coiled_region=coiled_region,
-        ),
+        coiled_kwargs=github_cluster_kwargs,
     )
     wrapped_enrich_repository = _wrap_func_with_coiled_prefect_task(
         _enrich_repository_with_data_required_for_matching,
         coiled_func_name="github_cluster",
-        coiled_kwargs=_get_small_cpu_api_cluster(
-            n_workers=n_github_tokens,
-            use_coiled=use_coiled,
-            coiled_region=coiled_region,
-        ),
+        coiled_kwargs=github_cluster_kwargs,
     )
     wrapped_match_prepped_pair = _wrap_func_with_coiled_prefect_task(
         entity_matching.match_articles_and_repositories,
@@ -880,20 +879,12 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     process_article_wrapped_task = _wrap_func_with_coiled_prefect_task(
         _process_matched_article,
         coiled_func_name="open_alex_cluster",
-        coiled_kwargs=_get_small_cpu_api_cluster(
-            n_workers=n_open_alex_tokens,
-            use_coiled=use_coiled,
-            coiled_region=coiled_region,
-        ),
+        coiled_kwargs=open_alex_cluster_kwargs,
     )
     process_github_wrapped_task = _wrap_func_with_coiled_prefect_task(
         _process_matched_repository,
         coiled_func_name="github_cluster",
-        coiled_kwargs=_get_small_cpu_api_cluster(
-            n_workers=n_github_tokens,
-            use_coiled=use_coiled,
-            coiled_region=coiled_region,
-        ),
+        coiled_kwargs=github_cluster_kwargs,
     )
     match_devs_and_researchers_wrapped_task = _wrap_func_with_coiled_prefect_task(
         entity_matching.match_devs_and_researchers_batch,
@@ -1335,7 +1326,8 @@ def snowball_sampling_discovery(
         }
 
         try:
-            # Start the flow
+            # Start the flow, counting this batch's API calls from a clean slate
+            api_stats.take()
             batch_link_counts = _snowball_sampling_discovery_flow(
                 author_developer_links=author_developer_link_batch,
                 iteration=iteration,
@@ -1357,6 +1349,8 @@ def snowball_sampling_discovery(
                 semantic_scholar_api_key=semantic_scholar_api_key,
                 extended_processing=extended_processing,
             )
+            batch_index = author_developer_index // author_developer_links_batch_size
+            print(f"Batch {batch_index} api stats: {json.dumps(api_stats.take())}")
 
         except Exception as e:
             print(
