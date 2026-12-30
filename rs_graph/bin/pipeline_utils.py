@@ -50,6 +50,19 @@ def _batched_lists[T](items: list[T], size: int) -> list[list[T]]:
     return [list(group) for group in itertools.batched(items, size)]
 
 
+def _balanced_lists[T](
+    items: list[T], n_lists: int, weight: Callable[[T], int]
+) -> list[list[T]]:
+    """Split items into at most n_lists lists of near-equal total weight."""
+    lists: list[list[T]] = [[] for _ in range(n_lists)]
+    totals = [0] * n_lists
+    for item in sorted(items, key=weight, reverse=True):
+        lightest = totals.index(min(totals))
+        lists[lightest].append(item)
+        totals[lightest] += weight(item)
+    return [group for group in lists if group]
+
+
 def _get_small_cpu_api_cluster(
     concurrent_tasks: int,
     use_coiled: bool,

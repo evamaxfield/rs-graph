@@ -41,7 +41,7 @@ from rs_graph.bin.pipeline_utils import (
     DEFAULT_GITHUB_TOKENS_FILE,
     DEFAULT_OPEN_ALEX_TOKENS_FILE,
     _append_rows_to_parquet,
-    _batched_lists,
+    _balanced_lists,
     _close_coiled_clusters,
     _get_basic_gpu_cluster_config,
     _get_github_cluster_kwargs,
@@ -524,8 +524,6 @@ def _armm_inferred_source_flow(  # noqa: C901
     rows: list[dict],
     dataset_source_name: str,
     results_folder: Path,
-    article_repository_matching_batch_size: int,
-    author_developer_matching_batch_size: int,
     gpu_workers: int,
     database_path: str | None,
     use_coiled: bool,
@@ -749,7 +747,8 @@ def _armm_inferred_source_flow(  # noqa: C901
     ]
 
     print(f"Scoring {len(scorable_pairs)} article-repository pairs...")
-    pair_batches = _batched_lists(scorable_pairs, article_repository_matching_batch_size)
+    # One task per GPU worker, so no GPU idles in a last round
+    pair_batches = _balanced_lists(scorable_pairs, gpu_workers, weight=lambda _: 1)
     prediction_futures = predict_task.map(
         inference_ready_pairs=[[prep for _, prep in batch] for batch in pair_batches],
     )
@@ -921,7 +920,14 @@ def _armm_inferred_source_flow(  # noqa: C901
     # Step 9: match developers and researchers (the ADAMM) and store the links
     print("Matching developers and researchers...")
     dev_researcher_futures = match_devs_and_researchers_task.map(
-        pairs=_batched_lists(stored_pairs, author_developer_matching_batch_size),
+        pairs=_balanced_lists(
+            stored_pairs,
+            gpu_workers,
+            # Combinations scored per pair, which varies from a few to thousands
+            weight=lambda pair: (
+                len(pair.developer_account_models) * len(pair.researcher_models)
+            ),
+        ),
     )
     for future in dev_researcher_futures:
         for dev_researcher_result in future.result():
@@ -1005,8 +1011,6 @@ def _process_row_batches(
     dataset_source_name: str,
     results_folder: Path,
     processed_rows_file: Path,
-    article_repository_matching_batch_size: int,
-    author_developer_matching_batch_size: int,
     gpu_workers: int,
     database_path: str | None,
     use_coiled: bool,
@@ -1025,8 +1029,6 @@ def _process_row_batches(
                 rows=list(row_batch),
                 dataset_source_name=dataset_source_name,
                 results_folder=results_folder,
-                article_repository_matching_batch_size=article_repository_matching_batch_size,
-                author_developer_matching_batch_size=author_developer_matching_batch_size,
                 gpu_workers=gpu_workers,
                 database_path=database_path,
                 use_coiled=use_coiled,
@@ -1088,8 +1090,6 @@ def ingest(
         help="Path to the SQLite database file to use. Not needed with --dry-run.",
     ),
     batch_size: int = 500,
-    article_repository_matching_batch_size: int = 32,
-    author_developer_matching_batch_size: int = 32,
     # Three GPU machines keep the model steps short next to the API lookups
     gpu_workers: int = 3,
     use_coiled: bool = False,
@@ -1150,7 +1150,6 @@ def ingest(
     print(f"Use Coiled: {use_coiled}")
     print(f"Coiled Region: {coiled_region}")
     print(f"GPU Workers: {gpu_workers}")
-    print(f"Author-Developer Matching Batch Size: {author_developer_matching_batch_size}")
     print(f"GitHub Token Count: {len(cycled_github_tokens)}")
     print(f"Open Alex Token Count: {len(open_alex_tokens)}")
     print("-" * 80)
@@ -1177,8 +1176,6 @@ def ingest(
             dataset_source_name=versioned_source_name,
             results_folder=results_folder,
             processed_rows_file=processed_rows_file,
-            article_repository_matching_batch_size=article_repository_matching_batch_size,
-            author_developer_matching_batch_size=author_developer_matching_batch_size,
             gpu_workers=gpu_workers,
             database_path=database_path,
             use_coiled=use_coiled,
