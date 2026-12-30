@@ -118,6 +118,11 @@ class _CountingRetry(Retry):
             api_stats.record("openalex", "other_error")
         return super().increment(method, url, response, error, _pool, _stacktrace)
 
+    def sleep(self, response: BaseHTTPResponse | None = None) -> None:
+        """Back off, then take a throttle slot, so retries stay under the request rate too."""
+        super().sleep(response)
+        _wait_for_open_alex_slot()
+
 
 def _get_counting_requests_session() -> requests.Session:
     """Make pyalex's retrying session, but with its requests and errors counted."""
@@ -145,7 +150,8 @@ def _setup_open_alex(open_alex_token: str) -> None:
     # Add retries
     pyalex.config.max_retries = 3
     pyalex.config.retry_backoff_factor = 0.5
-    pyalex.config.retry_http_codes = [429, 500, 503]
+    # 502 and 504 are the gateway errors OpenAlex's proxy returns under load; pyalex skips them
+    pyalex.config.retry_http_codes = [429, 500, 502, 503, 504]
 
     # pyalex looks this function up on every query, so this counts all OpenAlex requests
     pyalex.api._get_requests_session = _get_counting_requests_session

@@ -18,6 +18,9 @@ HF_CACHE_DIR = os.getenv("HF_CACHE_DIR", "/tmp/hf-cache")
 # Number of texts per GPU forward pass of the dev-author model
 DEV_AUTHOR_MODEL_BATCH_SIZE = 64
 
+# Number of texts per GPU forward pass of the article-repository model (long texts, so fewer)
+ARTICLE_REPO_MODEL_BATCH_SIZE = 16
+
 
 @lru_cache(maxsize=1)
 def _get_dev_author_model():
@@ -32,6 +35,7 @@ def _get_article_repo_model():
     return binary_article_repo_em.load_binary_article_repository_em_model(
         model_choice="optimized",
         cache_dir=HF_CACHE_DIR,
+        batch_size=ARTICLE_REPO_MODEL_BATCH_SIZE,
     )
 
 
