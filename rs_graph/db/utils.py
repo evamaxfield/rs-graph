@@ -324,7 +324,7 @@ def store_full_details(  # noqa: C901
             )
             assert pair.github_results.repository_model.id is not None
 
-            # A repository made just now has no languages or files yet, so they need no lookups
+            # A repository made just now has no contributors yet, so they need no lookups
             is_new_repository = pair.github_results.repository_model is unsaved_repository
 
             # Store the README
@@ -343,7 +343,7 @@ def store_full_details(  # noqa: C901
                 _add_all(
                     pair.github_results.repository_language_models,
                     session=session,
-                    bulk=is_new_repository,
+                    bulk=True,
                 )
 
             # Store the repository file models
@@ -353,7 +353,7 @@ def store_full_details(  # noqa: C901
                 _add_all(
                     pair.github_results.repository_file_models,
                     session=session,
-                    bulk=is_new_repository,
+                    bulk=True,
                 )
 
             # Repository contributor details
@@ -1090,8 +1090,9 @@ def get_stored_repositories(
     Rebuild the GitHub results of the repositories already stored, by lowercased `owner/name`.
 
     The models are new and unsaved, so `store_full_details` finds the stored rows as it does
-    for fresh API results. A part the database lacks (no README, languages, contributors or
-    files) is None, the same as when the API call for it was never made.
+    for fresh API results. A part the database lacks (no README, languages or contributors) is
+    None, the same as when the API call for it was never made. The files are left out: they are
+    already stored and nothing reads them before storage.
     """
     engine = get_engine(database_path=database_path)
     results: dict[str, types.GitHubResultModels] = {}
@@ -1122,7 +1123,6 @@ def get_stored_repositories(
         stored_by_id = {repository.id: repository for repository in stored}
         readmes: dict[int, db_models.RepositoryReadme] = {}
         languages: dict[int, list[db_models.RepositoryLanguage]] = {}
-        files: dict[int, list[db_models.RepositoryFile]] = {}
         contributors: dict[int, list[types.RepositoryContributorDetails]] = {}
         repository_ids = [repository_id for repository_id in stored_by_id if repository_id]
         for start in range(0, len(repository_ids), 500):
@@ -1141,13 +1141,6 @@ def get_stored_repositories(
             ):
                 assert language.repository_id is not None
                 languages.setdefault(language.repository_id, []).append(language)
-            for repository_file in session.exec(
-                select(db_models.RepositoryFile).where(
-                    col(db_models.RepositoryFile.repository_id).in_(ids)
-                )
-            ):
-                assert repository_file.repository_id is not None
-                files.setdefault(repository_file.repository_id, []).append(repository_file)
             contributor_stmt = select(
                 db_models.RepositoryContributor, db_models.DeveloperAccount
             ).where(
@@ -1176,11 +1169,7 @@ def get_stored_repositories(
                 ]
                 or None,
                 repository_contributor_details=contributors.get(repository_id) or None,
-                repository_file_models=[
-                    _unsaved_copy(repository_file)
-                    for repository_file in files.get(repository_id, [])
-                ]
-                or None,
+                repository_file_models=None,
             )
 
     return results
