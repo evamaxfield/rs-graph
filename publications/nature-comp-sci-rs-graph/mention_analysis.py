@@ -17,6 +17,8 @@ import polars as pl
 import seaborn as sns
 import statsmodels.formula.api as smf
 import utils as u
+from patsy import build_design_matrices
+from scipy.special import expit
 from scipy.stats import norm, pearsonr
 from statsmodels.discrete.discrete_model import BinaryResultsWrapper
 from statsmodels.stats.outliers_influence import variance_inflation_factor
@@ -461,7 +463,7 @@ def _trim_extreme_usage_pairs(
 
 def _fit_and_cluster(
     formula: str, data: pd.DataFrame, doc_groups: np.ndarray, lib_groups: np.ndarray
-) -> tuple[BinaryResultsWrapper, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[BinaryResultsWrapper, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Fit a logit model, then swap in the two-way (document x library) cluster-robust
     covariance (Cameron-Gelbach-Miller) for SEs, p-values, and CIs.
     """
@@ -475,7 +477,7 @@ def _fit_and_cluster(
     pvals = 2 * (1 - norm.cdf(np.abs(z)))
     ci_lo = params - 1.96 * se
     ci_hi = params + 1.96 * se
-    return model, se, pvals, ci_lo, ci_hi
+    return model, se, pvals, ci_lo, ci_hi, cov_both
 
 
 def _save_primary_model_tables(
@@ -484,6 +486,7 @@ def _save_primary_model_tables(
     pvals: np.ndarray,
     ci_lo: np.ndarray,
     ci_hi: np.ndarray,
+    cov: np.ndarray,
     regression_pd: pd.DataFrame,
     output_dir: Path,
 ) -> None:
@@ -515,6 +518,41 @@ def _save_primary_model_tables(
     corr_r, corr_p = pearsonr(
         regression_pd["age_years"], regression_pd["log_cumulative_imports"]
     )
+    # Predicted P(mentioned) across popularity percentiles, other covariates at median/reference.
+    pred_row = {}
+    for col in regression_pd.columns:
+        if col in ("is_mentioned", "document_id", "library_name_normalized"):
+            continue
+        pred_row[col] = (
+            sorted(regression_pd[col].unique())[0]  # reference (first sorted) level
+            if regression_pd[col].dtype == object
+            else float(regression_pd[col].median())
+        )
+    pcts = [10, 25, 50, 75, 90]
+    pop_at_pct = np.percentile(regression_pd["log_cumulative_imports"], pcts)
+    pred_df = pd.DataFrame([{**pred_row, "log_cumulative_imports": x} for x in pop_at_pct])
+    x_mat = np.asarray(
+        build_design_matrices([model.model.data.design_info], pred_df)[0], dtype=float
+    )
+    eta = x_mat @ params
+    eta_se = np.sqrt(np.einsum("ij,jk,ik->i", x_mat, cov, x_mat))
+    prob_df = pl.DataFrame(
+        {
+            "popularity_percentile": pcts,
+            "cumulative_importing_pairs": np.exp(pop_at_pct).tolist(),
+            "log_cumulative_imports": pop_at_pct.tolist(),
+            "predicted_probability": expit(eta).tolist(),
+            "prob_ci_lower_2way_cluster": expit(eta - 1.96 * eta_se).tolist(),
+            "prob_ci_upper_2way_cluster": expit(eta + 1.96 * eta_se).tolist(),
+            "age_years_held_at": pred_row["age_years"],
+            "publication_year_held_at": pred_row["document_publication_year"],
+            "field_held_at": pred_row["document_field_name_pruned"],
+            "type_held_at": pred_row["document_type_bucket"],
+        }
+    )
+    u.save_table(prob_df, "mention_primary_model_predicted_probabilities", output_dir)
+    print(prob_df)
+
     exog = model.model.exog
     exog_names = model.model.exog_names
     diag_rows = [
@@ -773,7 +811,7 @@ def predictors_of_software_mentioning(
                         .astype("category")
                         .cat.codes.to_numpy()
                     )
-                    model, se, pvals, ci_lo, ci_hi = _fit_and_cluster(
+                    model, se, pvals, ci_lo, ci_hi, cov_both = _fit_and_cluster(
                         formula, regression_pd, doc_groups, lib_groups
                     )
                     print(f"[{name}] N={int(model.nobs):,}")
@@ -784,7 +822,7 @@ def predictors_of_software_mentioning(
                         and name == "controlled"
                     ):
                         _save_primary_model_tables(
-                            model, se, pvals, ci_lo, ci_hi, regression_pd, output_dir
+                            model, se, pvals, ci_lo, ci_hi, cov_both, regression_pd, output_dir
                         )
                     for predictor in key_predictors:
                         idx = model.params.index.get_loc(predictor)
