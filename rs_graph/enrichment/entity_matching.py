@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import time
 import traceback
+from collections.abc import Callable
 from functools import lru_cache
+from typing import Any
 
 from sci_soft_models import binary_article_repo_em, dev_author_em
 from sci_soft_models.binary_article_repo_em import main as armm_main
@@ -211,6 +213,18 @@ def _prep_for_article_repository_matching(
         )
 
 
+def _run_sorted_by_length(
+    model: Callable[[list[str]], list[Any]], texts: list[str]
+) -> list[Any]:
+    """Run the model on the shortest texts first, to pad little; outputs keep input order."""
+    order = sorted(range(len(texts)), key=lambda index: len(texts[index]))
+    sorted_outputs = model([texts[index] for index in order])
+    outputs: list[Any] = [None] * len(texts)
+    for index, output in zip(order, sorted_outputs, strict=True):
+        outputs[index] = output
+    return outputs
+
+
 def predict_article_repository_pairs(
     inference_ready_pairs: list[binary_article_repo_em.InferenceReadyArticleRepositoryPair],
 ) -> list[types.ArticleRepositoryPrediction] | types.ErrorResult:
@@ -233,7 +247,7 @@ def predict_article_repository_pairs(
             )
             for pair in inference_ready_pairs
         ]
-        outputs = _get_article_repo_model()(texts)
+        outputs = _run_sorted_by_length(_get_article_repo_model(), texts)
 
         return [
             types.ArticleRepositoryPrediction(
