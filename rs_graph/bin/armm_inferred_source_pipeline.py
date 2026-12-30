@@ -21,8 +21,6 @@ import pickle
 import signal
 import time
 import traceback
-from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -43,16 +41,20 @@ from rs_graph.bin.pipeline_utils import (
     _append_rows_to_parquet,
     _balanced_lists,
     _close_coiled_clusters,
-    _get_basic_gpu_cluster_config,
-    _get_github_cluster_kwargs,
-    _get_open_alex_cluster_kwargs,
-    _load_open_alex_tokens,
-    _wrap_func_with_coiled_prefect_task,
-)
-from rs_graph.bin.snowball_sampling_discovery import (
+    _complete_matched_paper,
+    _complete_matched_repository,
+    _fill_contributor_profiles,
+    _gather_results,
+    _get_cluster_kwargs,
+    _get_gpu_environ,
     _handle_sigint,
+    _load_open_alex_tokens,
+    _look_up_contributor_profile,
     _shutdown_requested,
+    _stage_two_work,
     _summarize_errors,
+    _warm_up_clusters,
+    _wrap_func_with_coiled_prefect_task,
 )
 from rs_graph.data import DATA_FILES_DIR
 from rs_graph.db import models as db_models
@@ -71,7 +73,6 @@ PREDICTIONS_FILE_NAME = "predictions.parquet"
 NON_MATCH_PREDICTIONS_FILE_NAME = "non-match-predictions.parquet"
 PROCESSED_ROWS_FILE_NAME = "processed-rows.parquet"
 MISSING_REPOSITORIES_FILE_NAME = "missing-repositories.parquet"
-WARM_UP_TIMEOUT_SECONDS = 1800
 
 ###############################################################################
 # Helpers shared by the steps
@@ -98,36 +99,6 @@ def _stored_key(pair: types.ExpandedRepositoryDocumentPair) -> tuple[str, str]:
         pair.open_alex_results.document_model.doi,
         _repository_key(pair.github_results.repository_model),
     )
-
-
-def _gather_results(
-    keys: list[str],
-    futures: Iterable[Any],
-    label: str,
-    not_found: set[str] | None = None,
-) -> dict[str, Any]:
-    """Wait for the futures, report the errors and return the successful results by key.
-
-    Stops the run if GitHub asked for too long a wait, and adds the keys GitHub says do not
-    exist (404) to `not_found`.
-    """
-    results = dict(zip(keys, (future.result() for future in futures), strict=True))
-    errors = [result for result in results.values() if isinstance(result, types.ErrorResult)]
-    github.raise_if_rate_limit_abort(errors)
-    if not_found is not None:
-        not_found.update(
-            key
-            for key, result in results.items()
-            if isinstance(result, types.ErrorResult) and "HTTP Error 404" in result.error
-        )
-    if errors:
-        _summarize_errors(errors, label)
-
-    return {
-        key: result
-        for key, result in results.items()
-        if not isinstance(result, types.ErrorResult)
-    }
 
 
 def _attach_results(
@@ -299,220 +270,6 @@ def _look_up_repository_for_matching(
 
 ###############################################################################
 # Stage two: what storage needs, for matches only (run on the same clusters)
-
-
-# The only parts of an OpenAlex work that stage two reads
-STAGE_TWO_WORK_FIELDS = ("authorships", "awards")
-
-
-def _stage_two_work(pair: types.ExpandedRepositoryDocumentPair) -> dict[str, Any]:
-    """Keep only the parts of a paper's OpenAlex work that stage two reads."""
-    assert pair.pyalex_work is not None
-    return {
-        key: pair.pyalex_work[key] for key in STAGE_TWO_WORK_FIELDS if key in pair.pyalex_work
-    }
-
-
-def _complete_matched_paper(
-    open_alex_results: types.OpenAlexResultModels,
-    stage_two_work: dict[str, Any],
-    source: str,
-    open_alex_token: str,
-    semantic_scholar_api_key: str,
-) -> types.OpenAlexResultModels | types.ErrorResult:
-    """Add the authors, institutions and grants to a matched paper's OpenAlex results."""
-    return article.process_article(
-        paper_doi=open_alex_results.document_model.doi,
-        source=source,
-        open_alex_token=open_alex_token,
-        semantic_scholar_api_key=semantic_scholar_api_key,
-        existing_pyalex_work=stage_two_work,
-        existing_open_alex_results=open_alex_results,
-    )
-
-
-def _complete_matched_repository(
-    github_results: types.GitHubResultModels,
-    source: str,
-    github_api_key: str,
-) -> types.GitHubResultModels | types.ErrorResult:
-    """Add the languages, contributors and files to a repository freshly fetched from GitHub."""
-    return github.process_github_repo(
-        source=source,
-        repo_parts=types.RepoParts(
-            host=github_results.code_host_model.name,
-            owner=github_results.repository_model.owner,
-            name=github_results.repository_model.name,
-        ),
-        github_api_key=github_api_key,
-        # Already have these from stage one
-        fetch_repo_data=False,
-        fetch_repo_languages=True,
-        fetch_repo_readme=False,
-        fetch_repo_contributors=True,
-        # Logins only; the batch looks each unique person up once (see below)
-        fetch_contributor_profiles=False,
-        fetch_repo_commits_count=False,
-        fetch_repo_files=True,
-        existing_github_results=github_results,
-    )
-
-
-def _look_up_contributor_profile(
-    login: str,
-    source: str,
-    github_api_key: str,
-) -> github.RepoContributorInfoSimple | types.ErrorResult:
-    """Get one contributor's name and email from their GitHub profile."""
-    try:
-        return github._get_user_info_from_login(login=login, github_api_key=github_api_key)
-
-    except Exception as e:
-        return types.ErrorResult(
-            source=source,
-            step="contributor-profile-lookup",
-            identifier=login,
-            error=str(e),
-            traceback=traceback.format_exc(),
-        )
-
-
-def _fill_contributor_profiles(
-    repositories: dict[str, types.GitHubResultModels],
-    look_up_profile_task: Any,
-    cycled_github_tokens: GitHubTokensCycler,
-    source: str,
-    database_path: str | None,
-) -> dict[str, int]:
-    """Give every contributor of the repositories a name and email; return the counts.
-
-    Each unique login is looked up at most once, and not at all if the database already holds
-    that developer account. A contributor whose lookup fails is dropped from their repositories.
-    """
-    # One login per person (GitHub ignores case), with the first casing seen
-    logins: dict[str, str] = {}
-    for repository in repositories.values():
-        for detail in repository.repository_contributor_details or []:
-            username = detail.developer_account_model.username
-            logins.setdefault(username.lower(), username)
-
-    # Developer accounts already in the database need no lookup (a dry run has none)
-    profiles: dict[str, tuple[str | None, str | None]] = {}
-    if database_path is not None and logins:
-        code_host_name = next(iter(repositories.values())).code_host_model.name
-        profiles = db_utils.get_stored_developer_profiles(
-            code_host=code_host_name, usernames=list(logins), database_path=database_path
-        )
-    to_look_up = {key: login for key, login in logins.items() if key not in profiles}
-
-    print(f"Looking up {len(to_look_up)} contributor profiles on GitHub...")
-    profile_futures = look_up_profile_task.map(
-        login=list(to_look_up.values()),
-        source=unmapped(source),
-        github_api_key=[next(cycled_github_tokens) for _ in to_look_up],
-    )
-    profiles.update(
-        {
-            key: (profile.name, profile.email)
-            for key, profile in _gather_results(
-                list(to_look_up), profile_futures, "contributor profile lookup"
-            ).items()
-        }
-    )
-
-    # Rebuild each account so the name and email are normalized like any new account
-    for repository in repositories.values():
-        repository.repository_contributor_details = [
-            types.RepositoryContributorDetails(
-                developer_account_model=db_models.DeveloperAccount(
-                    code_host_id=detail.developer_account_model.code_host_id,
-                    username=detail.developer_account_model.username,
-                    name=profiles[detail.developer_account_model.username.lower()][0],
-                    email=profiles[detail.developer_account_model.username.lower()][1],
-                ),
-                repository_contributor_model=detail.repository_contributor_model,
-            )
-            for detail in repository.repository_contributor_details or []
-            if detail.developer_account_model.username.lower() in profiles
-        ]
-
-    return {
-        "contributor_logins": len(logins),
-        "contributors_known": len(logins) - len(to_look_up),
-        "contributors_looked_up": len(to_look_up),
-        "contributors_failed": len(to_look_up)
-        - len([key for key in to_look_up if key in profiles]),
-    }
-
-
-###############################################################################
-# Clusters
-
-
-def _get_cluster_kwargs(
-    n_github_tokens: int,
-    n_open_alex_tokens: int,
-    gpu_workers: int,
-    use_coiled: bool,
-    coiled_region: str,
-) -> tuple[dict, dict, dict]:
-    """Return the OpenAlex, GitHub and GPU cluster settings, as in the snowball pipeline."""
-    return (
-        _get_open_alex_cluster_kwargs(n_open_alex_tokens, use_coiled, coiled_region),
-        _get_github_cluster_kwargs(n_github_tokens, use_coiled, coiled_region),
-        _get_basic_gpu_cluster_config(
-            use_coiled=use_coiled, coiled_region=coiled_region, n_workers=gpu_workers
-        ),
-    )
-
-
-def _get_gpu_environ() -> dict[str, str]:
-    """Return the Hugging Face tokens the GPU workers need to download the models."""
-    return {
-        "HF_TOKEN": os.environ["HF_TOKEN"],
-        "HF_AUTH_TOKEN": os.environ["HF_AUTH_TOKEN"],
-    }
-
-
-def _no_op() -> None:
-    """Do nothing; calling it on a cluster only makes the cluster start."""
-
-
-def _warm_up_clusters(
-    n_github_tokens: int,
-    n_open_alex_tokens: int,
-    gpu_workers: int,
-    coiled_region: str,
-) -> None:
-    """Start the OpenAlex, GitHub and GPU clusters before batch 0, one after another.
-
-    The batches then find them running, because functions with the same name share a cluster.
-    """
-    open_alex_kwargs, github_kwargs, gpu_kwargs = _get_cluster_kwargs(
-        n_github_tokens,
-        n_open_alex_tokens,
-        gpu_workers,
-        use_coiled=True,
-        coiled_region=coiled_region,
-    )
-    warm_up_tasks = [
-        _wrap_func_with_coiled_prefect_task(
-            _no_op,
-            coiled_func_name=name,
-            coiled_kwargs=kwargs,
-            environ=environ,
-            warmup_timeout_seconds=WARM_UP_TIMEOUT_SECONDS,
-        )[0]
-        for name, kwargs, environ in [
-            ("open_alex_cluster", open_alex_kwargs, None),
-            ("github_cluster", github_kwargs, None),
-            ("gpu_cluster", gpu_kwargs, _get_gpu_environ()),
-        ]
-    ]
-    print("Starting the OpenAlex, GitHub and GPU clusters...")
-    with ThreadPoolExecutor(max_workers=len(warm_up_tasks)) as executor:
-        for future in [executor.submit(warm_up_task) for warm_up_task in warm_up_tasks]:
-            future.result()
 
 
 ###############################################################################
@@ -812,7 +569,9 @@ def _armm_inferred_source_flow(  # noqa: C901
     )
     completed_paper_futures = complete_paper_task.map(
         open_alex_results=[pair.open_alex_results for pair in papers_to_complete.values()],
-        stage_two_work=[_stage_two_work(pair) for pair in papers_to_complete.values()],
+        stage_two_work=[
+            _stage_two_work(pair.pyalex_work) for pair in papers_to_complete.values()
+        ],
         source=unmapped(dataset_source_name),
         open_alex_token=[next(cycled_open_alex_tokens) for _ in papers_to_complete],
         semantic_scholar_api_key=unmapped(semantic_scholar_api_key),

@@ -4,17 +4,18 @@ import itertools
 import json
 import os
 import signal
-import threading
 import time
 import traceback
-from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timedelta
+from typing import Any
 
 import polars as pl
 import typer
 from dotenv import load_dotenv
 from gh_tokens_loader import GitHubTokensCycler
 from prefect import flow, unmapped
+from sci_soft_models import binary_article_repo_em
 from tqdm import tqdm
 
 from rs_graph import __version__ as rs_graph_version
@@ -22,11 +23,21 @@ from rs_graph import types
 from rs_graph.bin.pipeline_utils import (
     DEFAULT_GITHUB_TOKENS_FILE,
     DEFAULT_OPEN_ALEX_TOKENS_FILE,
-    _batched_lists,
-    _get_basic_gpu_cluster_config,
-    _get_github_cluster_kwargs,
-    _get_open_alex_cluster_kwargs,
+    _balanced_lists,
+    _close_coiled_clusters,
+    _complete_matched_paper,
+    _complete_matched_repository,
+    _fill_contributor_profiles,
+    _gather_results,
+    _get_cluster_kwargs,
+    _get_gpu_environ,
+    _handle_sigint,
     _load_open_alex_tokens,
+    _look_up_contributor_profile,
+    _shutdown_requested,
+    _stage_two_work,
+    _summarize_errors,
+    _warm_up_clusters,
     _wrap_func_with_coiled_prefect_task,
 )
 from rs_graph.data import DATA_FILES_DIR
@@ -40,45 +51,7 @@ from rs_graph.utils.dt_and_td import parse_timedelta
 
 app = typer.Typer()
 
-# Event used to signal a graceful shutdown on keyboard interrupt.
-# When set, the pipeline will finish any in-progress critical storage
-# and exit at the next safe point.
-_shutdown_requested = threading.Event()
-
-
-def _handle_sigint(signum: int, frame: object) -> None:
-    if _shutdown_requested.is_set():
-        # Second interrupt — restore default handler and re-raise to force quit
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGINT)
-    _shutdown_requested.set()
-    print(
-        "\nInterrupt received. Will exit at next safe point "
-        "(before article-repo storage or after author-developer storage). "
-        "Press Ctrl+C again to force quit."
-    )
-
-
 ###############################################################################
-
-
-def _summarize_errors(errors: list[types.ErrorResult], label: str) -> None:
-    """Print a structured summary of errors grouped by step and error type."""
-    print(f"WARNING: {len(errors)} errored {label} results.")
-
-    # Group by step
-    step_groups: dict[str, list[types.ErrorResult]] = {}
-    for err in errors:
-        step_groups.setdefault(err.step, []).append(err)
-
-    for step, step_errors in step_groups.items():
-        print(f"  step='{step}': {len(step_errors)} errors")
-        # Count by error type (first line of error string, before ':')
-        error_types = Counter(
-            err.error.split("\n")[0].split(":")[0].strip() for err in step_errors
-        )
-        for error_type, count in error_types.most_common():
-            print(f"    {error_type}: {count}")
 
 
 def _get_author_articles_for_researcher(
@@ -144,6 +117,14 @@ def _get_developer_repositories_for_developer(
     return developer_repository_details_list
 
 
+def _is_checkable_article(
+    item: types.AuthorArticleDetails, ignorable_doi_spans: list[str]
+) -> bool:
+    """Whether an article has a DOI that is not in an ignorable span."""
+    doi = item.open_alex_results_models.document_model.doi
+    return doi is not None and not any(span in doi.lower() for span in ignorable_doi_spans)
+
+
 def _flatten_and_check_articles_in_db(
     all_author_articles_and_errors: list[
         list[types.AuthorArticleDetails | types.ErrorResult] | types.ErrorResult
@@ -161,6 +142,29 @@ def _flatten_and_check_articles_in_db(
     flattened_results: list[
         types.AuthorArticleDetails | types.FilteredResult | types.ErrorResult
     ] = []
+
+    # Check every article that gets past the DOI filters against the database in one go
+    checkable_articles = {
+        (
+            item.open_alex_results_models.document_model.doi,
+            item.open_alex_results_models.document_model.title,
+        )
+        for author_articles_and_errors in all_author_articles_and_errors
+        if not isinstance(author_articles_and_errors, types.ErrorResult)
+        for item in author_articles_and_errors
+        if isinstance(item, types.AuthorArticleDetails)
+        and _is_checkable_article(item, ignorable_doi_spans)
+    }
+    link_qualities = dict(
+        zip(
+            checkable_articles,
+            db_utils.check_article_links_quality_in_db(
+                articles=list(checkable_articles), database_path=database_path
+            ),
+            strict=True,
+        )
+    )
+
     for author_articles_and_errors in all_author_articles_and_errors:
         if isinstance(author_articles_and_errors, types.ErrorResult):
             flattened_results.append(author_articles_and_errors)
@@ -179,10 +183,7 @@ def _flatten_and_check_articles_in_db(
                         )
                         flattened_results.append(filtered_result)
 
-                    elif any(
-                        span in item.open_alex_results_models.document_model.doi.lower()
-                        for span in ignorable_doi_spans
-                    ):
+                    elif not _is_checkable_article(item, ignorable_doi_spans):
                         ignorable_doi_count += 1
                         filtered_result = types.FilteredResult(
                             source=item.researcher_open_alex_id,
@@ -192,11 +193,12 @@ def _flatten_and_check_articles_in_db(
                         flattened_results.append(filtered_result)
 
                     else:
-                        link_quality = db_utils.check_article_link_quality_in_db(
-                            article_doi=item.open_alex_results_models.document_model.doi,
-                            article_title=item.open_alex_results_models.document_model.title,
-                            database_path=database_path,
-                        )
+                        link_quality = link_qualities[
+                            (
+                                item.open_alex_results_models.document_model.doi,
+                                item.open_alex_results_models.document_model.title,
+                            )
+                        ]
                         if link_quality == "has_good_link":
                             already_in_db_count += 1
                             filtered_result = types.FilteredResult(
@@ -248,6 +250,29 @@ def _flatten_and_check_repositories_in_db(
     flattened_results: list[
         types.DeveloperRepositoryDetails | types.FilteredResult | types.ErrorResult
     ] = []
+
+    # Check every repository against the database in one go
+    unique_repositories = {
+        (
+            item.github_result_models.code_host_model.name,
+            item.github_result_models.repository_model.owner,
+            item.github_result_models.repository_model.name,
+        )
+        for developer_repositories_and_errors in all_developer_repositories_and_errors
+        if not isinstance(developer_repositories_and_errors, types.ErrorResult)
+        for item in developer_repositories_and_errors
+        if isinstance(item, types.DeveloperRepositoryDetails)
+    }
+    link_qualities = dict(
+        zip(
+            unique_repositories,
+            db_utils.check_repository_links_quality_in_db(
+                repositories=list(unique_repositories), database_path=database_path
+            ),
+            strict=True,
+        )
+    )
+
     for developer_repositories_and_errors in all_developer_repositories_and_errors:
         if isinstance(developer_repositories_and_errors, types.ErrorResult):
             flattened_results.append(developer_repositories_and_errors)
@@ -257,12 +282,13 @@ def _flatten_and_check_repositories_in_db(
                     flattened_results.append(item)
                 else:
                     possible_count += 1
-                    link_quality = db_utils.check_repository_link_quality_in_db(
-                        code_host=item.github_result_models.code_host_model.name,
-                        repo_owner=item.github_result_models.repository_model.owner,
-                        repo_name=item.github_result_models.repository_model.name,
-                        database_path=database_path,
-                    )
+                    link_quality = link_qualities[
+                        (
+                            item.github_result_models.code_host_model.name,
+                            item.github_result_models.repository_model.owner,
+                            item.github_result_models.repository_model.name,
+                        )
+                    ]
                     if link_quality == "has_good_link":
                         filtered_result = types.FilteredResult(
                             source=item.developer_account_username,
@@ -518,56 +544,78 @@ def _replace_enriched_repositories_in_possible_combinations(
     return updated_combinations
 
 
-def _create_batches_for_matching(
-    prepped_combinations: list[
-        types.AuthorArticleAndDeveloperRepositoryPairPreppedForMatching | types.ErrorResult
-    ],
-    batch_size: int,
-) -> list[list[types.AuthorArticleAndDeveloperRepositoryPairPreppedForMatching]]:
-    error_count = sum(1 for item in prepped_combinations if isinstance(item, types.ErrorResult))
-    if error_count > 0:
-        print(
-            f"WARNING: {error_count} prepped combinations were errors "
-            f"and will be skipped for matching."
-        )
-
-    batches: list[list[types.AuthorArticleAndDeveloperRepositoryPairPreppedForMatching]] = []
-    current_batch: list[types.AuthorArticleAndDeveloperRepositoryPairPreppedForMatching] = []
-    for item in prepped_combinations:
-        if isinstance(item, types.AuthorArticleAndDeveloperRepositoryPairPreppedForMatching):
-            current_batch.append(item)
-            if len(current_batch) >= batch_size:
-                batches.append(current_batch)
-                current_batch = []
-
-    # Add possible last batch
-    if len(current_batch) > 0:
-        batches.append(current_batch)
-
-    return batches
-
-
-def _filter_to_only_success_predictions(
-    matched_results: list[
-        list[types.MatchedAuthorArticleAndDeveloperRepositoryPair] | types.ErrorResult
-    ],
+def _score_candidates(
+    candidates: list[types.UncheckedPossibleAuthorArticleAndDeveloperRepositoryPair],
+    predict_task: Any,
+    gpu_workers: int,
 ) -> list[types.MatchedAuthorArticleAndDeveloperRepositoryPair]:
-    # Flatten results
-    flattened_results: list[types.MatchedAuthorArticleAndDeveloperRepositoryPair] = []
-    errors: list[types.ErrorResult] = []
-    for batch_result in matched_results:
-        if isinstance(batch_result, types.ErrorResult):
-            errors.append(batch_result)
-        else:
-            for item in batch_result:
-                flattened_results.append(item)
+    """Score the candidates with the ARMM, one task per GPU worker, and keep the matches."""
+    prepped: list[
+        tuple[
+            types.UncheckedPossibleAuthorArticleAndDeveloperRepositoryPair,
+            binary_article_repo_em.InferenceReadyArticleRepositoryPair,
+        ]
+    ] = []
+    prep_errors: list[types.ErrorResult] = []
+    for candidate in candidates:
+        try:
+            prepped.append(
+                (
+                    candidate,
+                    entity_matching.to_inference_ready_pair(
+                        candidate.author_article.open_alex_results_models,
+                        candidate.developer_repository.github_result_models,
+                    ),
+                )
+            )
+        except Exception as e:
+            prep_errors.append(
+                types.ErrorResult(
+                    source="snowball-sampling-discovery",
+                    step="prep-article-repo-matching",
+                    identifier=(
+                        f"{candidate.author_developer_link_id}-"
+                        f"{candidate.article_doi}-{candidate.repository_identifier}"
+                    ),
+                    error=str(e),
+                    traceback=traceback.format_exc(),
+                )
+            )
+    if prep_errors:
+        _summarize_errors(prep_errors, "article-repository matching prep")
 
-    if errors:
-        print(f"WARNING: {len(errors)} batch prediction errors:")
-        for err in errors:
-            print(f"  - {err.identifier}: {err.error}")
+    # Only the model inputs go to the GPUs, split so that no worker idles in a last round
+    batches = _balanced_lists(prepped, gpu_workers, weight=lambda _: 1)
+    prediction_futures = predict_task.map(
+        inference_ready_pairs=[[ready_pair for _, ready_pair in batch] for batch in batches],
+    )
 
-    return flattened_results
+    matches: list[types.MatchedAuthorArticleAndDeveloperRepositoryPair] = []
+    for batch, future in zip(batches, prediction_futures, strict=True):
+        predictions = future.result()
+        if isinstance(predictions, types.ErrorResult):
+            print(f"WARNING: article-repository matching batch failed: {predictions.error}")
+            continue
+        for (candidate, ready_pair), prediction in zip(batch, predictions, strict=True):
+            if prediction.label == "match":
+                matches.append(
+                    types.MatchedAuthorArticleAndDeveloperRepositoryPair(
+                        author_developer_link_id=candidate.author_developer_link_id,
+                        article_doi=candidate.article_doi,
+                        repository_identifier=candidate.repository_identifier,
+                        author_article=candidate.author_article,
+                        developer_repository=candidate.developer_repository,
+                        matched_details=binary_article_repo_em.MatchedArticleRepository(
+                            article_details=ready_pair.article_details,
+                            repository_details=ready_pair.repository_details,
+                            model_name=prediction.model_name,
+                            model_version=prediction.model_version,
+                            confidence=prediction.confidence,
+                        ),
+                    )
+                )
+
+    return matches
 
 
 def _get_unique_and_highest_confidence_prediction_results(
@@ -690,82 +738,6 @@ def _update_processed_links_cache(
     combined_df.write_parquet(cache_file)
 
 
-def _process_matched_article(
-    matched_pair: types.MatchedAuthorArticleAndDeveloperRepositoryPair,
-    open_alex_token: str,
-    semantic_scholar_api_key: str,
-) -> types.MatchedAuthorArticleAndDeveloperRepositoryPair | types.ErrorResult:
-    # Try getting the rest of the data
-    # Note: pyalex_work is typed as dict for JSON serialization, but is actually a pyalex.Work
-    updated_open_alex_results = article.process_article(
-        paper_doi=matched_pair.article_doi,
-        source=f"snowball-sampling-discovery-v{rs_graph_version}",
-        open_alex_token=open_alex_token,
-        semantic_scholar_api_key=semantic_scholar_api_key,
-        existing_pyalex_work=matched_pair.author_article.pyalex_work,  # type: ignore[arg-type]
-        existing_open_alex_results=matched_pair.author_article.open_alex_results_models,
-    )
-
-    if isinstance(updated_open_alex_results, types.ErrorResult):
-        return updated_open_alex_results
-
-    # Return updated matched pair
-    return types.MatchedAuthorArticleAndDeveloperRepositoryPair(
-        author_developer_link_id=matched_pair.author_developer_link_id,
-        article_doi=updated_open_alex_results.document_model.doi,
-        repository_identifier=matched_pair.repository_identifier,
-        author_article=types.AuthorArticleDetails(
-            author_developer_link_id=matched_pair.author_article.author_developer_link_id,
-            researcher_open_alex_id=matched_pair.author_article.researcher_open_alex_id,
-            pyalex_work=matched_pair.author_article.pyalex_work,
-            open_alex_results_models=updated_open_alex_results,
-        ),
-        developer_repository=matched_pair.developer_repository,
-        matched_details=matched_pair.matched_details,
-    )
-
-
-def _process_matched_repository(
-    matched_pair: types.MatchedAuthorArticleAndDeveloperRepositoryPair,
-    github_api_key: str,
-) -> types.MatchedAuthorArticleAndDeveloperRepositoryPair | types.ErrorResult:
-    # Try getting the rest of the data
-    updated_github_results = github.process_github_repo(
-        source=f"snowball-sampling-discovery-v{rs_graph_version}",
-        repo_parts=types.RepoParts(
-            host=matched_pair.developer_repository.github_result_models.code_host_model.name,
-            owner=matched_pair.developer_repository.github_result_models.repository_model.owner,
-            name=matched_pair.developer_repository.github_result_models.repository_model.name,
-        ),
-        github_api_key=github_api_key,
-        # Already have some of these
-        fetch_repo_data=False,
-        fetch_repo_languages=True,
-        fetch_repo_readme=False,
-        fetch_repo_contributors=True,
-        fetch_repo_commits_count=False,
-        fetch_repo_files=True,
-        existing_github_results=matched_pair.developer_repository.github_result_models,
-    )
-
-    if isinstance(updated_github_results, types.ErrorResult):
-        return updated_github_results
-
-    # Return updated matched pair
-    return types.MatchedAuthorArticleAndDeveloperRepositoryPair(
-        author_developer_link_id=matched_pair.author_developer_link_id,
-        article_doi=matched_pair.article_doi,
-        repository_identifier=matched_pair.repository_identifier,
-        author_article=matched_pair.author_article,
-        developer_repository=types.DeveloperRepositoryDetails(
-            author_developer_link_id=matched_pair.developer_repository.author_developer_link_id,
-            developer_account_username=matched_pair.developer_repository.developer_account_username,
-            github_result_models=updated_github_results,
-        ),
-        matched_details=matched_pair.matched_details,
-    )
-
-
 def _prep_updated_article_repository_details_for_storage_type(
     matched_pair: types.MatchedAuthorArticleAndDeveloperRepositoryPair,
     iteration: int,
@@ -819,8 +791,7 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     iteration: int,
     article_respository_allowed_datetime_difference_negative_td: timedelta,
     article_respository_allowed_datetime_difference_positive_td: timedelta,
-    article_repository_matching_batch_size: int,
-    author_developer_matching_batch_size: int,
+    gpu_workers: int,
     ignore_forks: bool,
     ignorable_doi_spans: list[str],
     database_path: str,
@@ -840,12 +811,9 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     # Get the number of open alex tokens
     n_open_alex_tokens = len(open_alex_tokens)
 
-    # Build each API cluster's settings once, so every task on a cluster shares them
-    open_alex_cluster_kwargs = _get_open_alex_cluster_kwargs(
-        n_open_alex_tokens, use_coiled, coiled_region
-    )
-    github_cluster_kwargs = _get_github_cluster_kwargs(
-        n_github_tokens, use_coiled, coiled_region
+    # Build each cluster's settings once, so every task on a cluster shares them
+    open_alex_cluster_kwargs, github_cluster_kwargs, gpu_cluster_kwargs = _get_cluster_kwargs(
+        n_github_tokens, n_open_alex_tokens, gpu_workers, use_coiled, coiled_region
     )
 
     # Preconstruct all wrapped tasks
@@ -864,35 +832,32 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
         coiled_func_name="github_cluster",
         coiled_kwargs=github_cluster_kwargs,
     )
-    wrapped_match_prepped_pair = _wrap_func_with_coiled_prefect_task(
-        entity_matching.match_articles_and_repositories,
+    wrapped_predict_pairs = _wrap_func_with_coiled_prefect_task(
+        entity_matching.predict_article_repository_pairs,
         coiled_func_name="gpu_cluster",
-        coiled_kwargs=_get_basic_gpu_cluster_config(
-            use_coiled=use_coiled,
-            coiled_region=coiled_region,
-        ),
-        environ={
-            "HF_TOKEN": os.environ["HF_TOKEN"],
-            "HF_AUTH_TOKEN": os.environ["HF_AUTH_TOKEN"],
-        },
+        coiled_kwargs=gpu_cluster_kwargs,
+        environ=_get_gpu_environ(),
     )
-    process_article_wrapped_task = _wrap_func_with_coiled_prefect_task(
-        _process_matched_article,
+    complete_paper_wrapped_task = _wrap_func_with_coiled_prefect_task(
+        _complete_matched_paper,
         coiled_func_name="open_alex_cluster",
         coiled_kwargs=open_alex_cluster_kwargs,
     )
-    process_github_wrapped_task = _wrap_func_with_coiled_prefect_task(
-        _process_matched_repository,
+    complete_repository_wrapped_task = _wrap_func_with_coiled_prefect_task(
+        _complete_matched_repository,
+        coiled_func_name="github_cluster",
+        coiled_kwargs=github_cluster_kwargs,
+    )
+    look_up_profile_wrapped_task = _wrap_func_with_coiled_prefect_task(
+        _look_up_contributor_profile,
         coiled_func_name="github_cluster",
         coiled_kwargs=github_cluster_kwargs,
     )
     match_devs_and_researchers_wrapped_task = _wrap_func_with_coiled_prefect_task(
         entity_matching.match_devs_and_researchers,
         coiled_func_name="gpu_cluster",
-        coiled_kwargs=_get_basic_gpu_cluster_config(
-            use_coiled=use_coiled,
-            coiled_region=coiled_region,
-        ),
+        coiled_kwargs=gpu_cluster_kwargs,
+        environ=_get_gpu_environ(),
     )
 
     # Submit both article and repo fetches concurrently
@@ -990,32 +955,12 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
         print("Shutdown requested — exiting before matching.")
         return None
 
-    # Prep for matching
-    print("Preparing for article-repository matching...")
-    prepped_combinations_for_matching = [
-        entity_matching._prep_for_article_repository_matching(
-            unchecked_possible_pair=unchecked_possible_pair,
-        )
-        for unchecked_possible_pair in possible_combinations_with_enriched_repos
-    ]
-
-    # Match in batches
-    print("Creating batches for article-repository matching...")
-    prepped_batches = _create_batches_for_matching(
-        prepped_combinations=prepped_combinations_for_matching,
-        batch_size=article_repository_matching_batch_size,
-    )
-
-    # Map and get results
+    # Score the candidate pairs and keep the matches
     print("Matching article-repository pairs...")
-    batched_matching_results = wrapped_match_prepped_pair.map(
-        inference_ready_article_repository_pairs=prepped_batches,
-    )
-
-    # Get successful predictions
-    print("Filtering to only successful predictions...")
-    prediction_results = _filter_to_only_success_predictions(
-        matched_results=[bmr.result() for bmr in batched_matching_results],
+    prediction_results = _score_candidates(
+        candidates=possible_combinations_with_enriched_repos,
+        predict_task=wrapped_predict_pairs,
+        gpu_workers=gpu_workers,
     )
 
     # Get unique prediction results
@@ -1028,50 +973,80 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
         print("Shutdown requested — exiting before extended processing.")
         return None
 
-    # Process all articles
-    # Submit both article and repo processing in parallel
-    # (they use independent APIs and clusters)
+    # Stage two for matches only; both lookups run in parallel (independent APIs and clusters)
+    # Each paper and repository is in at most one match, so their identifiers are unique keys
+    source = f"snowball-sampling-discovery-v{rs_graph_version}"
     print("Getting extended article data for predicted pairs...")
-    updated_article_processing_futures = process_article_wrapped_task.map(
-        matched_pair=prediction_results,
-        open_alex_token=[next(cycled_open_alex_tokens) for _ in range(len(prediction_results))],
+    article_futures = complete_paper_wrapped_task.map(
+        open_alex_results=[
+            pair.author_article.open_alex_results_models for pair in prediction_results
+        ],
+        stage_two_work=[
+            _stage_two_work(pair.author_article.pyalex_work) for pair in prediction_results
+        ],
+        source=unmapped(source),
+        open_alex_token=[next(cycled_open_alex_tokens) for _ in prediction_results],
         semantic_scholar_api_key=unmapped(semantic_scholar_api_key),
     )
 
     print("Getting extended repository data for predicted pairs...")
-    updated_github_futures = process_github_wrapped_task.map(
-        matched_pair=prediction_results,
-        github_api_key=[next(cycled_github_tokens) for _ in range(len(prediction_results))],
+    matched_repositories = {
+        pair.repository_identifier: pair.developer_repository.github_result_models
+        for pair in prediction_results
+    }
+    repository_futures = complete_repository_wrapped_task.map(
+        # The README stays here; stage two does not read it
+        github_results=[
+            replace(results, repository_readme_model=None)
+            for results in matched_repositories.values()
+        ],
+        source=unmapped(source),
+        github_api_key=[next(cycled_github_tokens) for _ in matched_repositories],
     )
 
-    # Collect both sets of results (they've been running in parallel)
     print("Collecting and merging article + repository processing results...")
-    gathered_article_results = [uapf.result() for uapf in updated_article_processing_futures]
-    gathered_repo_results = [ugf.result() for ugf in updated_github_futures]
-    github.raise_if_rate_limit_abort(gathered_repo_results)
+    completed_articles = _gather_results(
+        [pair.repository_identifier for pair in prediction_results],
+        article_futures,
+        "matched paper lookup",
+    )
+    completed_repositories = {
+        key: replace(
+            results, repository_readme_model=matched_repositories[key].repository_readme_model
+        )
+        for key, results in _gather_results(
+            list(matched_repositories), repository_futures, "matched repository lookup"
+        ).items()
+    }
 
-    # Merge: take article data from article results, repo data from repo results
+    # Look up each unique contributor once for the whole batch and fill in their details
+    _fill_contributor_profiles(
+        completed_repositories,
+        look_up_profile_task=look_up_profile_wrapped_task,
+        cycled_github_tokens=cycled_github_tokens,
+        source=source,
+        database_path=database_path,
+    )
+
+    # A pair whose paper or repository lookup failed is dropped (the errors are summarized)
     ready_for_storage = []
-    for article_result, repo_result in zip(
-        gathered_article_results, gathered_repo_results, strict=True
-    ):
-        if isinstance(article_result, types.ErrorResult):
-            print(
-                f"Error processing article for "
-                f"{article_result.identifier}: {article_result.error}"
-            )
-            continue
-        if isinstance(repo_result, types.ErrorResult):
-            print(f"Error processing repo for {repo_result.identifier}: {repo_result.error}")
+    for pair in prediction_results:
+        article_results = completed_articles.get(pair.repository_identifier)
+        repository_results = completed_repositories.get(pair.repository_identifier)
+        if article_results is None or repository_results is None:
             continue
 
         merged_pair = types.MatchedAuthorArticleAndDeveloperRepositoryPair(
-            author_developer_link_id=article_result.author_developer_link_id,
-            article_doi=article_result.article_doi,
-            repository_identifier=article_result.repository_identifier,
-            author_article=article_result.author_article,
-            developer_repository=repo_result.developer_repository,
-            matched_details=article_result.matched_details,
+            author_developer_link_id=pair.author_developer_link_id,
+            article_doi=article_results.document_model.doi,
+            repository_identifier=pair.repository_identifier,
+            author_article=replace(
+                pair.author_article, open_alex_results_models=article_results
+            ),
+            developer_repository=replace(
+                pair.developer_repository, github_result_models=repository_results
+            ),
+            matched_details=pair.matched_details,
         )
         ready_for_storage.append(
             _prep_updated_article_repository_details_for_storage_type(
@@ -1117,12 +1092,18 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
                 )
             else:
                 stored_pairs.append(stored_pair)
-            time.sleep(0.05)
 
     # Match devs and researchers
     print("Matching developers and researchers...")
     dev_researcher_futures = match_devs_and_researchers_wrapped_task.map(
-        pairs=_batched_lists(stored_pairs, author_developer_matching_batch_size),
+        pairs=_balanced_lists(
+            stored_pairs,
+            gpu_workers,
+            # Combinations scored per pair, which varies from a few to thousands
+            weight=lambda pair: (
+                len(pair.developer_account_models) * len(pair.researcher_models)
+            ),
+        ),
     )
 
     # Store the dev-researcher links
@@ -1143,16 +1124,13 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
                 database_path=database_path,
             )
             stored_dev_researchers.append(stored_dev_researcher)
-            time.sleep(0.05)
 
     # Note that we have now processed this author-developer link
     print("Marking snowball source author-developer links as processed...")
-    for adl in author_developer_links:
-        db_utils.update_researcher_developer_account_link_with_new_process_dt(
-            link_id=adl.author_developer_link_id,
-            database_path=database_path,
-        )
-        time.sleep(0.05)
+    db_utils.update_researcher_developer_account_links_with_new_process_dt(
+        link_ids=[adl.author_developer_link_id for adl in author_developer_links],
+        database_path=database_path,
+    )
 
     # Count document-repository links created per source author-developer link
     doc_repo_link_counts: dict[int, int] = {
@@ -1191,8 +1169,7 @@ def snowball_sampling_discovery(
     article_repository_allowed_datetime_difference_positive: str = "556 days",
     article_repository_allowed_datetime_difference_negative: str = "73 days",
     author_developer_links_batch_size: int = 24,
-    article_repository_matching_batch_size: int = 32,
-    author_developer_matching_batch_size: int = 32,
+    gpu_workers: int = 6,
     ignore_forks: bool = True,
     ignorable_doi_spans: list[str] = ignorable_doi_spans_default,
     use_coiled: bool = False,
@@ -1262,7 +1239,7 @@ def snowball_sampling_discovery(
     print(f"Coiled Region: {coiled_region}")
     print(f"GitHub Token Count: {n_github_tokens}")
     print(f"Open Alex Token Count: {n_open_alex_tokens}")
-    print(f"Author-Developer Matching Batch Size: {author_developer_matching_batch_size}")
+    print(f"GPU Workers: {gpu_workers}")
     print(f"Extended Processing: {extended_processing}")
     print("-" * 80)
 
@@ -1316,76 +1293,89 @@ def snowball_sampling_discovery(
         len(hydrated_author_developer_links) // author_developer_links_batch_size
         + add_remainder_batch
     )
-    for author_developer_index in tqdm(
-        range(
-            0,
-            len(hydrated_author_developer_links),
-            author_developer_links_batch_size,
-        ),
-        desc="Author-Developer Link Batches",
-        total=total_n_batches,
-    ):
-        author_developer_link_batch = hydrated_author_developer_links[
-            author_developer_index : author_developer_index + author_developer_links_batch_size
-        ]
-        batch_link_counts: dict[int, int] | None = {
-            link.author_developer_link_id: 0 for link in author_developer_link_batch
-        }
-
-        batch_index = author_developer_index // author_developer_links_batch_size
-
-        try:
-            # Start the flow, counting this batch's API calls from a clean slate
-            api_stats.take()
-            batch_link_counts = _snowball_sampling_discovery_flow(
-                author_developer_links=author_developer_link_batch,
-                iteration=iteration,
-                article_respository_allowed_datetime_difference_negative_td=(
-                    article_respository_allowed_datetime_difference_negative_td
-                ),
-                article_respository_allowed_datetime_difference_positive_td=(
-                    article_respository_allowed_datetime_difference_positive_td
-                ),
-                article_repository_matching_batch_size=article_repository_matching_batch_size,
-                author_developer_matching_batch_size=author_developer_matching_batch_size,
-                ignore_forks=ignore_forks,
-                ignorable_doi_spans=ignorable_doi_spans,
-                database_path=database_path,
-                use_coiled=use_coiled,
+    # Shut this run's Coiled clusters down however the loop ends
+    try:
+        # Start all three clusters before batch 0, one after another (coiled runs them in turn)
+        if use_coiled and total_n_batches:
+            _warm_up_clusters(
+                n_github_tokens=n_github_tokens,
+                n_open_alex_tokens=n_open_alex_tokens,
+                gpu_workers=gpu_workers,
                 coiled_region=coiled_region,
-                cycled_github_tokens=cycled_github_tokens,
-                open_alex_tokens=open_alex_tokens,
-                semantic_scholar_api_key=semantic_scholar_api_key,
-                extended_processing=extended_processing,
             )
-            print(f"Batch {batch_index} api stats: {json.dumps(api_stats.take())}")
 
-        except github.GitHubRateLimitAbortError as e:
-            # Leave the batch unrecorded so a rerun redoes it, and stop the whole run
-            batch_link_counts = None
-            print(f"Stopping the run on batch {batch_index}: {e}")
-            raise
+        for author_developer_index in tqdm(
+            range(
+                0,
+                len(hydrated_author_developer_links),
+                author_developer_links_batch_size,
+            ),
+            desc="Author-Developer Link Batches",
+            total=total_n_batches,
+        ):
+            author_developer_link_batch = hydrated_author_developer_links[
+                author_developer_index : author_developer_index
+                + author_developer_links_batch_size
+            ]
+            batch_link_counts: dict[int, int] | None = {
+                link.author_developer_link_id: 0 for link in author_developer_link_batch
+            }
 
-        except Exception as e:
-            print(
-                f"Something went wrong processing author-developer link batch "
-                f"starting at index {author_developer_index}."
-            )
-            print("Error:", str(e))
-            print(traceback.format_exc())
+            batch_index = author_developer_index // author_developer_links_batch_size
 
-        finally:
-            if batch_link_counts is not None:
-                _update_processed_links_cache(
+            try:
+                # Start the flow, counting this batch's API calls from a clean slate
+                api_stats.take()
+                batch_link_counts = _snowball_sampling_discovery_flow(
+                    author_developer_links=author_developer_link_batch,
                     iteration=iteration,
-                    link_counts=batch_link_counts,
+                    article_respository_allowed_datetime_difference_negative_td=(
+                        article_respository_allowed_datetime_difference_negative_td
+                    ),
+                    article_respository_allowed_datetime_difference_positive_td=(
+                        article_respository_allowed_datetime_difference_positive_td
+                    ),
+                    gpu_workers=gpu_workers,
+                    ignore_forks=ignore_forks,
+                    ignorable_doi_spans=ignorable_doi_spans,
+                    database_path=database_path,
+                    use_coiled=use_coiled,
+                    coiled_region=coiled_region,
+                    cycled_github_tokens=cycled_github_tokens,
+                    open_alex_tokens=open_alex_tokens,
+                    semantic_scholar_api_key=semantic_scholar_api_key,
+                    extended_processing=extended_processing,
                 )
+                print(f"Batch {batch_index} api stats: {json.dumps(api_stats.take())}")
 
-        time.sleep(1)
+            except github.GitHubRateLimitAbortError as e:
+                # Leave the batch unrecorded so a rerun redoes it, and stop the whole run
+                batch_link_counts = None
+                print(f"Stopping the run on batch {batch_index}: {e}")
+                raise
 
-        if _shutdown_requested.is_set():
-            print("Shutdown requested — exiting after completing current batch.")
-            break
+            except Exception as e:
+                print(
+                    f"Something went wrong processing author-developer link batch "
+                    f"starting at index {author_developer_index}."
+                )
+                print("Error:", str(e))
+                print(traceback.format_exc())
+
+            finally:
+                if batch_link_counts is not None:
+                    _update_processed_links_cache(
+                        iteration=iteration,
+                        link_counts=batch_link_counts,
+                    )
+
+            time.sleep(1)
+
+            if _shutdown_requested.is_set():
+                print("Shutdown requested — exiting after completing current batch.")
+                break
+    finally:
+        _close_coiled_clusters()
 
 
 ###############################################################################

@@ -181,38 +181,6 @@ def to_inference_ready_pair(
     )
 
 
-def _prep_for_article_repository_matching(
-    unchecked_possible_pair: types.UncheckedPossibleAuthorArticleAndDeveloperRepositoryPair,
-) -> types.AuthorArticleAndDeveloperRepositoryPairPreppedForMatching | types.ErrorResult:
-    try:
-        inference_ready_pair = to_inference_ready_pair(
-            unchecked_possible_pair.author_article.open_alex_results_models,
-            unchecked_possible_pair.developer_repository.github_result_models,
-        )
-
-        return types.AuthorArticleAndDeveloperRepositoryPairPreppedForMatching(
-            author_developer_link_id=unchecked_possible_pair.author_developer_link_id,
-            article_doi=unchecked_possible_pair.article_doi,
-            repository_identifier=unchecked_possible_pair.repository_identifier,
-            author_article=unchecked_possible_pair.author_article,
-            developer_repository=unchecked_possible_pair.developer_repository,
-            inference_ready_pair=inference_ready_pair,
-        )
-
-    except Exception as e:
-        return types.ErrorResult(
-            source="author-developer-article-repo-discovery",
-            step="prep-article-repo-matching",
-            identifier=(
-                f"{unchecked_possible_pair.author_developer_link_id}-"
-                f"{unchecked_possible_pair.article_doi}-"
-                f"{unchecked_possible_pair.repository_identifier}"
-            ),
-            error=str(e),
-            traceback=traceback.format_exc(),
-        )
-
-
 def _run_sorted_by_length(
     model: Callable[[list[str]], list[Any]], texts: list[str]
 ) -> list[Any]:
@@ -234,7 +202,7 @@ def predict_article_repository_pairs(
     Returns one prediction per pair, in the same order. The model package's own
     `match_articles_and_repositories` keeps only the matches, so this prepares the same input
     text (as that function does, with the "optimized" model) and calls the loaded model on all
-    of it at once. Snowball sampling keeps using the package function.
+    of it at once, shortest texts first.
     """
     try:
         model_details = binary_article_repo_em.get_model_details("optimized")
@@ -262,60 +230,6 @@ def predict_article_repository_pairs(
     except Exception as e:
         return types.ErrorResult(
             source="article-repository-matching",
-            step="article-repository-matching",
-            identifier="",
-            error=str(e),
-            traceback=traceback.format_exc(),
-        )
-
-
-def match_articles_and_repositories(
-    inference_ready_article_repository_pairs: list[
-        types.AuthorArticleAndDeveloperRepositoryPairPreppedForMatching
-    ],
-) -> list[types.MatchedAuthorArticleAndDeveloperRepositoryPair] | types.ErrorResult:
-    try:
-        # Create LUT to match after prediction
-        inputs_lut = {
-            (pair.article_doi, pair.repository_identifier): pair
-            for pair in inference_ready_article_repository_pairs
-        }
-
-        # Predict match
-        results = binary_article_repo_em.match_articles_and_repositories(
-            inference_ready_article_repository_pairs=[
-                pair.inference_ready_pair for pair in inference_ready_article_repository_pairs
-            ],
-            model_choice="optimized",
-            loaded_binary_article_repo_em_model=_get_article_repo_model(),
-            skip_pairs_with_missing_or_short_readme=False,
-        )
-
-        # Results LUT
-        results_lut = {
-            (
-                result.article_details.doi,
-                f"{result.repository_details.owner}/{result.repository_details.name}",
-            ): result
-            for result in results
-        }
-
-        # Convert to typed results
-        return [
-            types.MatchedAuthorArticleAndDeveloperRepositoryPair(
-                author_developer_link_id=inputs_lut[key].author_developer_link_id,
-                article_doi=inputs_lut[key].article_doi,
-                repository_identifier=inputs_lut[key].repository_identifier,
-                author_article=inputs_lut[key].author_article,
-                developer_repository=inputs_lut[key].developer_repository,
-                matched_details=results_lut[key],
-            )
-            for key in results_lut.keys()
-        ]
-
-    except Exception as e:
-        return types.ErrorResult(
-            source="snowball-sampling-discovery",
             step="article-repository-matching",
             identifier="",
             error=str(e),
