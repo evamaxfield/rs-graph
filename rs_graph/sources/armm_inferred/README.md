@@ -54,16 +54,19 @@ every raw link with the text around it (`links/`) and every published-DOI lookup
 Europe PMC preprints are read from Europe PMC's full-text dump
 (`https://ftp.ebi.ac.uk/pub/databases/pmc/preprints/`, eight `PPR<first>_PPR<last>.xml.gz`
 files and `pprid.txt.gz`, about 1.6 GB), not the REST API. `europepmc.bulk_files` can download
-them itself, but EBI's server refuses some HTTPS connections and one refusal fails a whole chunk.
-So download them with curl before running `extract-links europepmc`, as the 2026-12-29 run did
-(the dump that run used was dated 2026-12-26):
+them itself, but EBI's HTTPS server often refuses connections or drops transfers partway
+(their side, not a block on us), and one refusal fails a whole chunk. So download them with curl
+before running `extract-links europepmc`: over plain HTTP, one file at a time, resuming partial
+files. The 2026-12-30 run read a dump dated 2026-12-26 and finished all 79 chunks in 25 minutes:
 
 ```bash
 B=../rs-graph-europepmc/cache/preprints-fulltext   # europepmc.BULK_FOLDER, beside this repo
-U=https://ftp.ebi.ac.uk/pub/databases/pmc/preprints
+U=http://ftp.ebi.ac.uk/pub/databases/pmc/preprints
 mkdir -p $B
-for f in $(curl -s $U/ | grep -o 'PPR[0-9]*_PPR[0-9]*\.xml\.gz' | sort -u) pprid.txt.gz; do
-  curl -fsS --retry 10 --retry-connrefused -o $B/$f.part $U/$f && gzip -t $B/$f.part && mv $B/$f.part $B/$f
+for f in $(curl -fsS --retry 5 --retry-delay 60 $U/ | grep -o 'PPR[0-9]*_PPR[0-9]*\.xml\.gz' | sort -u) pprid.txt.gz; do
+  [ -f $B/$f ] && continue
+  curl -fsS -C - --retry 30 --retry-all-errors --retry-delay 60 -o $B/$f.part $U/$f \
+    && gzip -t $B/$f.part && mv $B/$f.part $B/$f
 done
 ```
 
