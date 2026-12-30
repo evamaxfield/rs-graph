@@ -14,6 +14,7 @@ from prefect.cache_policies import NO_CACHE
 from sqlalchemy import event
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Mapped
 from sqlmodel import (
     Session,
     SQLModel,
@@ -22,6 +23,7 @@ from sqlmodel import (
     create_engine,
     or_,
     select,
+    update,
 )
 from tqdm import tqdm
 
@@ -598,94 +600,114 @@ def store_dev_researcher_em_links_task(
 _EXTENDED_CONFIDENCE_THRESHOLD = 0.9994
 
 
-def check_article_link_quality_in_db(
-    article_doi: str,
-    article_title: str,
+LinkQuality = Literal["not_in_db", "has_good_link", "has_only_poor_links"]
+
+
+def _link_qualities(
+    session: Session,
+    id_column: Mapped[int],
+    ids: list[int],
+) -> dict[int, LinkQuality]:
+    """Rate each stored document or repository by its links; any good or unscored link wins."""
+    qualities: dict[int, LinkQuality] = dict.fromkeys(ids, "has_only_poor_links")
+    for chunk in _chunked(ids):
+        links_stmt = select(
+            id_column, db_models.DocumentRepositoryLink.predictive_model_confidence
+        ).where(id_column.in_(chunk))
+        for stored_id, confidence in session.exec(links_stmt):
+            if confidence is None or confidence >= _EXTENDED_CONFIDENCE_THRESHOLD:
+                qualities[stored_id] = "has_good_link"
+
+    return qualities
+
+
+def check_article_links_quality_in_db(
+    articles: list[tuple[str, str]],
     database_path: str,
-) -> Literal["not_in_db", "has_good_link", "has_only_poor_links"]:
+) -> list[LinkQuality]:
+    """Rate many (DOI, title) articles at once: by DOI, then alternate DOI, then exact title."""
     engine = get_engine(database_path=database_path)
-    article_doi = normalize_doi(article_doi)
-
     with Session(engine) as session:
-        document_stmt = select(db_models.Document).where(db_models.Document.doi == article_doi)
-        document_model = session.exec(document_stmt).first()
+        documents = _find_stored_documents(
+            session,
+            {str(index): [normalize_doi(doi)] for index, (doi, _) in enumerate(articles)},
+        )
 
-        if document_model is None:
-            alternate_stmt = select(db_models.DocumentAlternateDOI).where(
-                db_models.DocumentAlternateDOI.doi == article_doi
+        # Only an article with no DOI or alternate DOI match falls back to its exact title
+        titles = sorted(
+            {
+                title.strip()
+                for index, (_, title) in enumerate(articles)
+                if str(index) not in documents and title is not None
+            }
+        )
+        documents_by_title: dict[str, db_models.Document] = {}
+        for chunk in _chunked(titles):
+            title_stmt = select(db_models.Document).where(
+                col(db_models.Document.title).in_(chunk)
             )
-            alternate_model = session.exec(alternate_stmt).first()
+            for document in session.exec(title_stmt):
+                documents_by_title.setdefault(document.title, document)
 
-            if alternate_model is not None:
-                doc_stmt = select(db_models.Document).where(
-                    db_models.Document.id == alternate_model.document_id
-                )
-                document_model = session.exec(doc_stmt).first()
-            elif article_title is not None:
-                title_stmt = select(db_models.Document).where(
-                    db_models.Document.title == article_title.strip()
-                )
-                document_model = session.exec(title_stmt).first()
+        document_ids: list[int | None] = []
+        for index, (_, title) in enumerate(articles):
+            document = documents.get(str(index))
+            if document is None and title is not None:
+                document = documents_by_title.get(title.strip())
+            document_ids.append(document.id if document is not None else None)
 
-        if document_model is None:
-            return "not_in_db"
-
-        links_stmt = select(db_models.DocumentRepositoryLink).where(
-            db_models.DocumentRepositoryLink.document_id == document_model.id
+        qualities = _link_qualities(
+            session,
+            col(db_models.DocumentRepositoryLink.document_id),
+            sorted({document_id for document_id in document_ids if document_id is not None}),
         )
-        links = list(session.exec(links_stmt).all())
 
-        for link in links:
-            if (
-                link.predictive_model_confidence is None
-                or link.predictive_model_confidence >= _EXTENDED_CONFIDENCE_THRESHOLD
-            ):
-                return "has_good_link"
-
-        return "has_only_poor_links"
+    return [
+        "not_in_db" if document_id is None else qualities[document_id]
+        for document_id in document_ids
+    ]
 
 
-def check_repository_link_quality_in_db(
-    code_host: str,
-    repo_owner: str,
-    repo_name: str,
+def check_repository_links_quality_in_db(
+    repositories: list[tuple[str, str, str]],
     database_path: str,
-) -> Literal["not_in_db", "has_good_link", "has_only_poor_links"]:
+) -> list[LinkQuality]:
+    """Rate many (code host, owner, name) repositories at once by their stored links."""
     engine = get_engine(database_path=database_path)
-    code_host = code_host.lower().strip()
-    repo_owner = repo_owner.lower().strip()
-    repo_name = repo_name.lower().strip()
-
+    keys = [
+        (code_host.lower().strip(), owner.lower().strip(), name.lower().strip())
+        for code_host, owner, name in repositories
+    ]
     with Session(engine) as session:
-        code_host_stmt = select(db_models.CodeHost).where(db_models.CodeHost.name == code_host)
-        code_host_model = session.exec(code_host_stmt).first()
-
-        if code_host_model is None:
-            return "not_in_db"
-
-        repository_stmt = select(db_models.Repository).where(
-            db_models.Repository.code_host_id == code_host_model.id,
-            db_models.Repository.owner == repo_owner,
-            db_models.Repository.name == repo_name,
+        code_host_stmt = select(db_models.CodeHost).where(
+            col(db_models.CodeHost.name).in_(sorted({key[0] for key in keys}))
         )
-        repository_model = session.exec(repository_stmt).first()
+        code_host_ids = {host.name: host.id for host in session.exec(code_host_stmt)}
 
-        if repository_model is None:
-            return "not_in_db"
+        # The owner query can return an owner's other repositories, so keep the wanted ones
+        wanted = set(keys)
+        repository_ids: dict[tuple[str, str, str], int] = {}
+        for code_host, code_host_id in code_host_ids.items():
+            owners = sorted({key[1] for key in keys if key[0] == code_host})
+            for chunk in _chunked(owners):
+                repository_stmt = select(db_models.Repository).where(
+                    db_models.Repository.code_host_id == code_host_id,
+                    col(db_models.Repository.owner).in_(chunk),
+                )
+                for repository in session.exec(repository_stmt):
+                    key = (code_host, repository.owner, repository.name)
+                    if key in wanted and repository.id is not None:
+                        repository_ids[key] = repository.id
 
-        links_stmt = select(db_models.DocumentRepositoryLink).where(
-            db_models.DocumentRepositoryLink.repository_id == repository_model.id
+        qualities = _link_qualities(
+            session,
+            col(db_models.DocumentRepositoryLink.repository_id),
+            sorted(set(repository_ids.values())),
         )
-        links = list(session.exec(links_stmt).all())
 
-        for link in links:
-            if (
-                link.predictive_model_confidence is None
-                or link.predictive_model_confidence >= _EXTENDED_CONFIDENCE_THRESHOLD
-            ):
-                return "has_good_link"
-
-        return "has_only_poor_links"
+    return [
+        qualities[repository_ids[key]] if key in repository_ids else "not_in_db" for key in keys
+    ]
 
 
 def _all_dois_of_pair(pair: types.ExpandedRepositoryDocumentPair) -> list[str]:
@@ -1423,39 +1445,29 @@ def get_stored_papers(
     return results
 
 
-def update_researcher_developer_account_link_with_new_process_dt(
-    link_id: int,
+def update_researcher_developer_account_links_with_new_process_dt(
+    link_ids: list[int],
     database_path: str,
-) -> db_models.ResearcherDeveloperAccountLink | types.ErrorResult:
-    # Get the engine
+) -> types.ErrorResult | None:
+    """Mark many researcher-developer account links as snowball processed in one go."""
     engine = get_engine(database_path=database_path)
-
-    # Create a session
     with Session(engine) as session:
         try:
-            # Get the link
-            stmt = select(db_models.ResearcherDeveloperAccountLink).where(
-                db_models.ResearcherDeveloperAccountLink.id == link_id,
-            )
-            link_model = session.exec(stmt).first()
-            assert link_model is not None
-
-            # Update the last processed datetime
-            link_model.last_snowball_processed_datetime = datetime.now()
-
-            # Commit
-            session.add(link_model)
+            for chunk in _chunked(link_ids):
+                session.exec(
+                    update(db_models.ResearcherDeveloperAccountLink)
+                    .where(col(db_models.ResearcherDeveloperAccountLink.id).in_(chunk))
+                    .values(last_snowball_processed_datetime=datetime.now())
+                )
             session.commit()
-            session.refresh(link_model)
-
-            return link_model
+            return None
 
         except Exception as e:
             session.rollback()
             return types.ErrorResult(
                 source="snowball-sampling-discovery",
                 step="update-researcher-dev-account-link-process-dt",
-                identifier=f"researcher-dev-account-link-id-{link_id}",
+                identifier=f"researcher-dev-account-link-ids-{link_ids}",
                 error=str(e),
                 traceback=traceback.format_exc(),
             )
