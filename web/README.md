@@ -1,7 +1,6 @@
 # rs-graph web
 
-Docs/marketing site for the rs-graph dataset. See
-`experiments-comms/memory/2026-08-20-rs-graph-docs-site-plan.md` for the full design doc.
+Docs/marketing site for the rs-graph dataset.
 
 ## Layout
 
