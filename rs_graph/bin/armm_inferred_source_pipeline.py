@@ -1090,7 +1090,8 @@ def ingest(
     batch_size: int = 500,
     article_repository_matching_batch_size: int = 32,
     author_developer_matching_batch_size: int = 32,
-    gpu_workers: int = 1,
+    # Three GPU machines keep the model steps short next to the API lookups
+    gpu_workers: int = 3,
     use_coiled: bool = False,
     coiled_region: str = "us-west-2",
     github_tokens_file: str = DEFAULT_GITHUB_TOKENS_FILE,
