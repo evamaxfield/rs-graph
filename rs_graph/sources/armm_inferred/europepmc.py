@@ -31,7 +31,8 @@ REST_BASE_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 PREPRINT_QUERY = "SRC:PPR AND HAS_FT:Y"
 SEARCH_PAGE_SIZE = 1000
 BULK_URL = "https://ftp.ebi.ac.uk/pub/databases/pmc/preprints/"
-# Pinned to the dump first downloaded into this folder; a newer dump goes in a new folder name
+# Pinned to the dump first downloaded into this folder (with curl, see the README); a newer
+# dump goes in a new folder name
 BULK_FOLDER = extract.DATA_ROOT / DATA_FOLDER / "cache" / "preprints-fulltext"
 BULK_FILE_NAME = re.compile(r"PPR(\d+)_PPR(\d+)\.xml\.gz")
 # Downloaded last, so its presence marks the dump as complete

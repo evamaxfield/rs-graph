@@ -49,6 +49,27 @@ every raw link with the text around it (`links/`) and every published-DOI lookup
 (`api-responses/`). The published-DOI lookups cache their answers, one file per key, in
 `research/rs-graph-armm-inferred-cache/` (`api_cache.py`).
 
+### Europe PMC's bulk files are downloaded with curl first
+
+Europe PMC preprints are read from Europe PMC's full-text dump
+(`https://ftp.ebi.ac.uk/pub/databases/pmc/preprints/`, eight `PPR<first>_PPR<last>.xml.gz`
+files and `pprid.txt.gz`, about 1.6 GB), not the REST API. `europepmc.bulk_files` can download
+them itself, but EBI's server refuses some HTTPS connections and one refusal fails a whole chunk.
+So download them with curl before running `extract-links europepmc`, as the 2026-12-29 run did
+(the dump that run used was dated 2026-12-26):
+
+```bash
+B=../rs-graph-europepmc/cache/preprints-fulltext   # europepmc.BULK_FOLDER, beside this repo
+U=https://ftp.ebi.ac.uk/pub/databases/pmc/preprints
+mkdir -p $B
+for f in $(curl -s $U/ | grep -o 'PPR[0-9]*_PPR[0-9]*\.xml\.gz' | sort -u) pprid.txt.gz; do
+  curl -fsS --retry 10 --retry-connrefused -o $B/$f.part $U/$f && gzip -t $B/$f.part && mv $B/$f.part $B/$f
+done
+```
+
+`pprid.txt.gz` comes last because its presence tells `bulk_files` the dump is complete. A newer
+dump goes in a new folder, so a rerun reads the same files.
+
 ## Ingesting
 
 ```bash
