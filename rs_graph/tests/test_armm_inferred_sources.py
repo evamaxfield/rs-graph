@@ -18,6 +18,7 @@ from rs_graph.sources.armm_inferred import (
     arxiv,
     documents,
     eartharxiv,
+    europepmc,
     extract,
     http_fetch,
     osf,
@@ -286,6 +287,58 @@ def test_arxiv_lister_reads_the_real_manifest_when_it_is_on_disk() -> None:
         ET.parse(cache / "arXiv_src_manifest.xml").getroot().findall("file")
     )
     assert frame["tar"].str.starts_with("src/arXiv_src_").all()
+
+
+###############################################################################
+# Europe PMC: bulk files
+
+
+def fake_bulk_article(ppr_id: str, body: str) -> str:
+    return (
+        f'<article><front><article-meta><article-id pub-id-type="archive">{ppr_id}</article-id>'
+        f'<article-id pub-id-type="doi">10.1/{ppr_id}</article-id></article-meta></front>'
+        f"<body><p>{body}</p></body></article>"
+    )
+
+
+def test_scanning_a_bulk_file_reads_wanted_preprints_and_returns_the_rest(
+    tmp_path: Path,
+) -> None:
+    link = '<ext-link xlink:href="https://github.com/foo/bar" xmlns:xlink="x">code</ext-link>'
+    path = tmp_path / "PPR1_PPR9.xml.gz"
+    articles = (
+        fake_bulk_article("PPR1", f"see {link}"),
+        fake_bulk_article("PPR2", "not wanted"),
+        fake_bulk_article("PPR3", "also not wanted"),
+    )
+    path.write_bytes(gzip.compress(f"<articles>{''.join(articles)}</articles>".encode()))
+    wanted = {"PPR1": {"article_id": "PPR1"}, "PPR9": {"article_id": "PPR9"}}
+    results, missing = europepmc.scan_bulk_file(path, wanted)
+    assert [row["article_id"] for row, _, _ in results] == ["PPR1"]
+    _, paper, error = results[0]
+    assert error is None and paper is not None
+    assert paper.doi == "10.1/ppr1"
+    assert any("github.com/foo/bar" in target for target, _ in paper.hyperlinks)
+    assert missing == [{"article_id": "PPR9"}]
+
+
+def test_bulk_file_for_picks_the_file_whose_range_holds_the_id() -> None:
+    files = [(1, 100, Path("a.xml.gz")), (200, 300, Path("b.xml.gz"))]
+    assert europepmc.bulk_file_for("PPR250", files) == Path("b.xml.gz")
+    assert europepmc.bulk_file_for("PPR150", files) is None
+
+
+def test_preprint_of_reads_the_first_preprint_of_link() -> None:
+    record = {
+        "commentCorrectionList": {
+            "commentCorrection": [
+                {"type": "Comment on", "source": "MED", "id": "1"},
+                {"type": "Preprint of", "source": "MED", "id": "36646960"},
+            ]
+        }
+    }
+    assert europepmc.preprint_of(record) == "MED:36646960"
+    assert europepmc.preprint_of({}) is None
 
 
 ###############################################################################

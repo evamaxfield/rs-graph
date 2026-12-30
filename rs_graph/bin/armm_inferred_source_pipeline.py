@@ -47,7 +47,6 @@ from rs_graph.bin.pipeline_utils import (
     _get_github_cluster_kwargs,
     _get_open_alex_cluster_kwargs,
     _load_open_alex_tokens,
-    _raise_if_github_rate_limit_abort,
     _wrap_func_with_coiled_prefect_task,
 )
 from rs_graph.bin.snowball_sampling_discovery import (
@@ -114,7 +113,7 @@ def _gather_results(
     """
     results = dict(zip(keys, (future.result() for future in futures), strict=True))
     errors = [result for result in results.values() if isinstance(result, types.ErrorResult)]
-    _raise_if_github_rate_limit_abort(errors)
+    github.raise_if_rate_limit_abort(errors)
     if not_found is not None:
         not_found.update(
             key
@@ -588,7 +587,7 @@ def _armm_inferred_source_flow(  # noqa: C901
         coiled_kwargs=github_cluster_kwargs,
     )
     match_devs_and_researchers_task = _wrap_func_with_coiled_prefect_task(
-        entity_matching.match_devs_and_researchers_batch,
+        entity_matching.match_devs_and_researchers,
         coiled_func_name="gpu_cluster",
         coiled_kwargs=gpu_cluster_kwargs,
     )
@@ -644,10 +643,11 @@ def _armm_inferred_source_flow(  # noqa: C901
         for key, parts in unique_repo_parts.items()
         if key not in stored_repositories and key not in missing_repositories
     }
+    n_known_missing = len(missing_repositories & unique_repo_parts.keys())
     print(
         f"Looking up {len(repos_to_look_up)} repositories on GitHub "
         f"({len(stored_repositories)} more rebuilt from the database, "
-        f"{len(missing_repositories & unique_repo_parts.keys())} more known missing)..."
+        f"{n_known_missing} more known missing)..."
     )
     repository_futures = look_up_repository_task.map(
         repo_parts=list(repos_to_look_up.values()),
@@ -856,17 +856,15 @@ def _armm_inferred_source_flow(  # noqa: C901
         source=dataset_source_name,
         database_path=database_path,
     )
+    completed_papers = {
+        doi: replace(papers_to_complete[doi], open_alex_results=results)
+        for doi, results in _gather_results(
+            list(papers_to_complete), completed_paper_futures, "matched paper lookup"
+        ).items()
+    }
     ready_for_storage = _attach_results(
         matched_pairs,
-        papers={
-            **stored_papers,
-            **{
-                doi: replace(papers_to_complete[doi], open_alex_results=results)
-                for doi, results in _gather_results(
-                    list(papers_to_complete), completed_paper_futures, "matched paper lookup"
-                ).items()
-            },
-        },
+        papers={**stored_papers, **completed_papers},
         repositories=completed_repositories,
     )
     details_api_stats = api_stats.take()
@@ -893,7 +891,7 @@ def _armm_inferred_source_flow(  # noqa: C901
         "papers_reused_from_database": len(stored_papers),
         "papers_stage_two_skipped": len(all_matched_papers) - len(papers_to_complete),
         "repositories_reused_from_database": len(stored_repositories),
-        "repositories_known_missing": len(missing_repositories & unique_repo_parts.keys()),
+        "repositories_known_missing": n_known_missing,
         "repositories_stage_two_skipped": len(all_matched_repositories)
         - len(repositories_to_complete),
         **contributor_counts,

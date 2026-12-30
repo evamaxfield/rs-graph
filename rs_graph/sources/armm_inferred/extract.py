@@ -100,8 +100,8 @@ class Source:
     `list_articles` returns the full-run frame (article_id, source_doi and the fetch keys).
     `fetch` returns the document bytes for a frame row (None when there are none) and `read`
     turns them into a Paper. `read` runs even without bytes, so a source can still return the
-    links its platform records. A source that fetches in bulk (arXiv's tars) sets
-    `read_in_bulk` instead of `fetch`/`read`.
+    links its platform records. A source that fetches in bulk (arXiv's tars, Europe PMC's bulk
+    files) sets `read_in_bulk` instead of `fetch`/`read`.
     """
 
     name: str

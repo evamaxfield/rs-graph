@@ -31,7 +31,6 @@ from rs_graph.bin.pipeline_utils import (
     _get_open_alex_cluster_kwargs,
     _load_elsevier_api_keys,
     _load_open_alex_tokens,
-    _raise_if_github_rate_limit_abort,
     _wrap_func_with_coiled_prefect_task,
 )
 from rs_graph.db import utils as db_utils
@@ -280,14 +279,14 @@ def _prelinked_dataset_ingestion_flow(
 
             # Match devs and researchers
             match_devs_and_researchers_wrapped_task = _wrap_func_with_coiled_prefect_task(
-                entity_matching.match_devs_and_researchers_batch,
+                entity_matching.match_devs_and_researchers,
                 coiled_kwargs=_get_basic_gpu_cluster_config(
                     use_coiled=use_coiled,
                     coiled_region=coiled_region,
                 ),
             )
             stored_pairs = [f.result() for f in stored_futures]
-            _raise_if_github_rate_limit_abort(stored_pairs)
+            github.raise_if_rate_limit_abort(stored_pairs)
             dev_researcher_group_futures = match_devs_and_researchers_wrapped_task.map(
                 pairs=_batched_lists(stored_pairs, author_developer_matching_batch_size),
             )

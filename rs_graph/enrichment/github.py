@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 import traceback
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -69,6 +70,17 @@ class RepoContributorInfo(DataClassJsonMixin):
 
 class GitHubRateLimitAbortError(Exception):
     """GitHub asked for a wait too long to sit out; the whole run should stop."""
+
+
+def raise_if_rate_limit_abort(results: Iterable[Any]) -> None:
+    """Stop the run if any error result (alone or in a list) is a too-long GitHub wait."""
+    for result in results:
+        for item in result if isinstance(result, list) else [result]:
+            if (
+                isinstance(item, types.ErrorResult)
+                and GitHubRateLimitAbortError.__name__ in item.traceback
+            ):
+                raise GitHubRateLimitAbortError(f"{item.identifier}: {item.error}")
 
 
 def _rate_limit_wait_seconds(headers: Any) -> float:

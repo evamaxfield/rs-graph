@@ -2,7 +2,7 @@
 
 import itertools
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, overload
 
@@ -12,8 +12,6 @@ import yaml
 from prefect import Task, task
 from prefect.cache_policies import NO_CACHE
 
-from rs_graph import types
-from rs_graph.enrichment import github
 from rs_graph.utils import api_stats
 
 ###############################################################################
@@ -27,24 +25,13 @@ DEFAULT_ERRORS_CACHE_FILE = DEFAULT_RESULTS_DIR / "errors-cache.parquet"
 # t4g.xlarge has 4 vCPUs: 2 threads each for I/O-bound API calls, 1 each for CPU-bound work
 API_THREADS_PER_MACHINE = 8
 CPU_THREADS_PER_MACHINE = 4
-# One t4g.2xlarge (8 vCPUs, 2 threads each) per OpenAlex key, so a key's requests share one
-# process and its 27 requests per second throttle (see enrichment/article.py)
+# One t4g.2xlarge (8 vCPUs, 2 threads each) per OpenAlex key, so the per-process throttle keeps
+# each key near 27 requests per second on average (see enrichment/article.py)
 OPEN_ALEX_VM_TYPE = "t4g.2xlarge"
 OPEN_ALEX_CONCURRENT_REQUESTS_PER_KEY = 16
 GITHUB_CONCURRENT_REQUESTS_PER_TOKEN = 3
 
 ###############################################################################
-
-
-def _raise_if_github_rate_limit_abort(results: Iterable[Any]) -> None:
-    """Stop the run if any error result (alone or in a list) is a too-long GitHub wait."""
-    for result in results:
-        for item in result if isinstance(result, list) else [result]:
-            if (
-                isinstance(item, types.ErrorResult)
-                and github.GitHubRateLimitAbortError.__name__ in item.traceback
-            ):
-                raise github.GitHubRateLimitAbortError(f"{item.identifier}: {item.error}")
 
 
 def _append_rows_to_parquet(rows: list[dict], path: Path) -> None:
@@ -92,7 +79,6 @@ def _get_small_cpu_api_cluster(
 def _get_open_alex_cluster_kwargs(
     n_open_alex_tokens: int, use_coiled: bool, coiled_region: str
 ) -> dict:
-    """Size the OpenAlex cluster for OPEN_ALEX_CONCURRENT_REQUESTS_PER_KEY requests per key."""
     return _get_small_cpu_api_cluster(
         concurrent_tasks=n_open_alex_tokens * OPEN_ALEX_CONCURRENT_REQUESTS_PER_KEY,
         use_coiled=use_coiled,
@@ -105,7 +91,6 @@ def _get_open_alex_cluster_kwargs(
 def _get_github_cluster_kwargs(
     n_github_tokens: int, use_coiled: bool, coiled_region: str
 ) -> dict:
-    """Size the GitHub cluster for GITHUB_CONCURRENT_REQUESTS_PER_TOKEN requests per token."""
     return _get_small_cpu_api_cluster(
         concurrent_tasks=n_github_tokens * GITHUB_CONCURRENT_REQUESTS_PER_TOKEN,
         use_coiled=use_coiled,

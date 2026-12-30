@@ -66,8 +66,8 @@ def _require_field(data: dict, field: str, context: str) -> Any:
 
 OPEN_ALEX_API_CALL_COUNT = 0
 
-# OpenAlex allows 30 requests per second per key; 27 leaves 10% headroom. Each key's requests
-# all come from one machine, so one throttle per process spaces them out.
+# OpenAlex allows 30 requests per second per key; 27 leaves 10% headroom. The throttle is per
+# process, and the cluster has one machine per key, so on average each key stays near 27.
 OPEN_ALEX_MAX_REQUESTS_PER_SECOND = 27
 _open_alex_next_request_time = 0.0
 _open_alex_throttle_lock = threading.Lock()

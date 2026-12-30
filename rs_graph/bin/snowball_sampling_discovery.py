@@ -27,7 +27,6 @@ from rs_graph.bin.pipeline_utils import (
     _get_github_cluster_kwargs,
     _get_open_alex_cluster_kwargs,
     _load_open_alex_tokens,
-    _raise_if_github_rate_limit_abort,
     _wrap_func_with_coiled_prefect_task,
 )
 from rs_graph.data import DATA_FILES_DIR
@@ -888,7 +887,7 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
         coiled_kwargs=github_cluster_kwargs,
     )
     match_devs_and_researchers_wrapped_task = _wrap_func_with_coiled_prefect_task(
-        entity_matching.match_devs_and_researchers_batch,
+        entity_matching.match_devs_and_researchers,
         coiled_func_name="gpu_cluster",
         coiled_kwargs=_get_basic_gpu_cluster_config(
             use_coiled=use_coiled,
@@ -937,7 +936,7 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     )
 
     developer_repository_results = [dr.result() for dr in developer_repositories]
-    _raise_if_github_rate_limit_abort(developer_repository_results)
+    github.raise_if_rate_limit_abort(developer_repository_results)
 
     print("Filtering out repositories already in the database...")
     flattened_developer_repositories = _flatten_and_check_repositories_in_db(
@@ -976,7 +975,7 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     )
 
     enriched_repository_results = [er.result() for er in enriched_repositories]
-    _raise_if_github_rate_limit_abort(enriched_repository_results)
+    github.raise_if_rate_limit_abort(enriched_repository_results)
 
     # Replace enriched repositories back into possible combinations
     print("Replacing enriched repositories back into possible combinations...")
@@ -1049,7 +1048,7 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     print("Collecting and merging article + repository processing results...")
     gathered_article_results = [uapf.result() for uapf in updated_article_processing_futures]
     gathered_repo_results = [ugf.result() for ugf in updated_github_futures]
-    _raise_if_github_rate_limit_abort(gathered_repo_results)
+    github.raise_if_rate_limit_abort(gathered_repo_results)
 
     # Merge: take article data from article results, repo data from repo results
     ready_for_storage = []

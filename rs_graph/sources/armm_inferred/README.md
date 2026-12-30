@@ -81,7 +81,9 @@ once in each), the flow does:
    are fetched from OpenAlex, falling back to the alternate DOIs. A repository already in the
    database is rebuilt from it likewise (`db_utils.get_stored_repositories`), README and commit
    count included, with no GitHub call. A dry run has no database, so everything comes from
-   the APIs. Non-matches and 404s are never stored, so they are looked up again when they recur.
+   the APIs. Non-matches are never stored, so they are looked up again when they recur.
+   Repositories that returned 404 are saved in `missing-repositories.parquet` and skipped on
+   later batches and runs.
 4. Join the results onto the pairs and summarize errors. A paper's alternate DOIs are every
    other DOI it is known by (its first row's alternates, Semantic Scholar's resolved DOI and
    the one OpenAlex lacked), never the stored DOI itself.
@@ -99,7 +101,9 @@ once in each), the flow does:
    each group is scored in one model call.
 10. Record the batch's rows in the processed-rows cache, so a rerun skips them. A batch is
     recorded even when it raised an error (as in the snowball sampling pipeline), but not when
-    Ctrl+C stopped it, so it is redone.
+    Ctrl+C stopped it, or when GitHub asked for a wait over 20 minutes (which stops the whole
+    run), so it is redone. Each batch also prints a `Batch N api stats:` line with its API call
+    counts.
 
 Every match is stored whatever its confidence, so it can be subset later. A paper may have
 several repositories and a repository several papers. Results go to
@@ -123,7 +127,8 @@ Each `<source>.py` fills in an `extract.Source` and ends with
   bioRxiv's and medRxiv's are packages, and `extract.keep_latest_version` keeps the newest per
   DOI);
 - `fetch(row)` returns the document's bytes and `read(row, data)` turns them into a
-  `documents.Paper`; or `read_in_bulk(rows, workers)` for arXiv;
+  `documents.Paper`; or `read_in_bulk(rows, workers)` for arXiv and Europe PMC (which reads its bulk
+  files and falls back to the API for preprints they lack);
 - `published_dois(rows, cache_dir, responses)` finds the published version's DOI;
 - `chunk_size` (frame rows per chunk) and `reads_from_s3` (run the fetch on many Coiled
   workers in `us-east-1`).
