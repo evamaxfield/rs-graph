@@ -112,7 +112,7 @@ once in each), the flow does:
    other DOI it is known by (its first row's alternates, Semantic Scholar's resolved DOI and
    the one OpenAlex lacked), never the stored DOI itself.
 5. Second database check with the resolved DOI, then drop duplicate (DOI, repository) pairs.
-6. Score every pair with the ARMM on the `gpu_cluster` (`entity_matching.predict_article_repository_pairs`).
+6. Score every pair with the ARMM on the `gpu_cluster`, one group per GPU worker (`entity_matching.predict_article_repository_pairs`).
 7. Stage-two lookups for matches only: authors, institutions and grants, for papers fetched
    fresh this run only (a paper rebuilt from the database keeps its stored ones); repository languages,
    contributor logins and files, for repositories fetched fresh from GitHub this run only. A
@@ -121,8 +121,8 @@ once in each), the flow does:
    batch, skipping developer accounts the database already holds.
 8. Store each match with its confidence (`db_utils.store_full_details`).
 9. Match developers and researchers (the ADAMM) and store the links. Pairs go to the
-   `gpu_cluster` in groups of `--author-developer-matching-batch-size` (32 by default), and
-   each group is scored in one model call.
+   `gpu_cluster` in one group per GPU worker, balanced by their number of developer-author
+   combinations, and each group is scored in one model call.
 10. Record the batch's rows in the processed-rows cache, so a rerun skips them. A batch is
     recorded even when it raised an error (as in the snowball sampling pipeline), but not when
     Ctrl+C stopped it, or when GitHub asked for a wait over 20 minutes (which stops the whole
