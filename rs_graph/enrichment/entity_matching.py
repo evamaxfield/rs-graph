@@ -60,14 +60,14 @@ def _match_stored_pairs(pairs: list[types.StoredRepositoryDocumentPair]) -> None
     # Predict matches for all pairs in one batched model call
     matches_per_pair = dev_author_em.match_dev_author_groups(
         [
-            (
-                [
+            dev_author_em.DevAuthorGroup(
+                devs=[
                     dev_author_em.DeveloperDetails(
                         username=d.username, name=d.name, email=d.email
                     )
                     for d in devs.values()
                 ],
-                list(researchers),
+                authors=list(researchers),
             )
             for devs, researchers in zip(devs_per_pair, researchers_per_pair, strict=True)
         ],
