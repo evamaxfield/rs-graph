@@ -58,7 +58,7 @@ modeling = [
   "pyarrow>=12",
   "rustworkx>=0.17",
   "scipy>=1,<2",
-  "sci-soft-models @ git+ssh://git@github.com/WeberLab-UW/sci-soft-models.git@adamm-batching",
+  "sci-soft-models @ git+ssh://git@github.com/WeberLab-UW/sci-soft-models.git@ai-detection",
   "seaborn>=0.13,<0.14",
   "statsmodels>=0.14,<0.15",
   "tqdm>=4,<5",
@@ -112,7 +112,7 @@ pipeline = [
   "python-dotenv>=1,<2",
   "pyyaml>=6,<7",
   "requests>=2,<3",
-  "sci-soft-models @ git+ssh://git@github.com/WeberLab-UW/sci-soft-models.git@adamm-batching",
+  "sci-soft-models @ git+ssh://git@github.com/WeberLab-UW/sci-soft-models.git@ai-detection",
   "tqdm>=4,<5",
   "typer>=0.15",
 ]
