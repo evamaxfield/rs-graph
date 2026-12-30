@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 import itertools
+import json
 import os
 import signal
 import threading
@@ -21,8 +22,10 @@ from rs_graph import types
 from rs_graph.bin.pipeline_utils import (
     DEFAULT_GITHUB_TOKENS_FILE,
     DEFAULT_OPEN_ALEX_TOKENS_FILE,
+    _batched_lists,
     _get_basic_gpu_cluster_config,
-    _get_small_cpu_api_cluster,
+    _get_github_cluster_kwargs,
+    _get_open_alex_cluster_kwargs,
     _load_open_alex_tokens,
     _wrap_func_with_coiled_prefect_task,
 )
@@ -30,6 +33,7 @@ from rs_graph.data import DATA_FILES_DIR
 from rs_graph.db import models as db_models
 from rs_graph.db import utils as db_utils
 from rs_graph.enrichment import article, entity_matching, github
+from rs_graph.utils import api_stats
 from rs_graph.utils.dt_and_td import parse_timedelta
 
 ###############################################################################
@@ -816,6 +820,7 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     article_respository_allowed_datetime_difference_negative_td: timedelta,
     article_respository_allowed_datetime_difference_positive_td: timedelta,
     article_repository_matching_batch_size: int,
+    author_developer_matching_batch_size: int,
     ignore_forks: bool,
     ignorable_doi_spans: list[str],
     database_path: str,
@@ -835,33 +840,29 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     # Get the number of open alex tokens
     n_open_alex_tokens = len(open_alex_tokens)
 
+    # Build each API cluster's settings once, so every task on a cluster shares them
+    open_alex_cluster_kwargs = _get_open_alex_cluster_kwargs(
+        n_open_alex_tokens, use_coiled, coiled_region
+    )
+    github_cluster_kwargs = _get_github_cluster_kwargs(
+        n_github_tokens, use_coiled, coiled_region
+    )
+
     # Preconstruct all wrapped tasks
     wrapped_get_articles_for_researcher = _wrap_func_with_coiled_prefect_task(
         _get_author_articles_for_researcher,
         coiled_func_name="open_alex_cluster",
-        coiled_kwargs=_get_small_cpu_api_cluster(
-            n_workers=7,
-            use_coiled=use_coiled,
-            coiled_region=coiled_region,
-        ),
+        coiled_kwargs=open_alex_cluster_kwargs,
     )
     wrapped_get_repositories_for_developer = _wrap_func_with_coiled_prefect_task(
         _get_developer_repositories_for_developer,
         coiled_func_name="github_cluster",
-        coiled_kwargs=_get_small_cpu_api_cluster(
-            n_workers=n_github_tokens,
-            use_coiled=use_coiled,
-            coiled_region=coiled_region,
-        ),
+        coiled_kwargs=github_cluster_kwargs,
     )
     wrapped_enrich_repository = _wrap_func_with_coiled_prefect_task(
         _enrich_repository_with_data_required_for_matching,
         coiled_func_name="github_cluster",
-        coiled_kwargs=_get_small_cpu_api_cluster(
-            n_workers=n_github_tokens,
-            use_coiled=use_coiled,
-            coiled_region=coiled_region,
-        ),
+        coiled_kwargs=github_cluster_kwargs,
     )
     wrapped_match_prepped_pair = _wrap_func_with_coiled_prefect_task(
         entity_matching.match_articles_and_repositories,
@@ -878,20 +879,12 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     process_article_wrapped_task = _wrap_func_with_coiled_prefect_task(
         _process_matched_article,
         coiled_func_name="open_alex_cluster",
-        coiled_kwargs=_get_small_cpu_api_cluster(
-            n_workers=n_open_alex_tokens,
-            use_coiled=use_coiled,
-            coiled_region=coiled_region,
-        ),
+        coiled_kwargs=open_alex_cluster_kwargs,
     )
     process_github_wrapped_task = _wrap_func_with_coiled_prefect_task(
         _process_matched_repository,
         coiled_func_name="github_cluster",
-        coiled_kwargs=_get_small_cpu_api_cluster(
-            n_workers=n_github_tokens,
-            use_coiled=use_coiled,
-            coiled_region=coiled_region,
-        ),
+        coiled_kwargs=github_cluster_kwargs,
     )
     match_devs_and_researchers_wrapped_task = _wrap_func_with_coiled_prefect_task(
         entity_matching.match_devs_and_researchers,
@@ -942,9 +935,12 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
         extended_processing=extended_processing,
     )
 
+    developer_repository_results = [dr.result() for dr in developer_repositories]
+    github.raise_if_rate_limit_abort(developer_repository_results)
+
     print("Filtering out repositories already in the database...")
     flattened_developer_repositories = _flatten_and_check_repositories_in_db(
-        all_developer_repositories_and_errors=[dr.result() for dr in developer_repositories],
+        all_developer_repositories_and_errors=developer_repository_results,
         database_path=database_path,
         ignore_forks=ignore_forks,
         extended_processing=extended_processing,
@@ -978,12 +974,15 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
         ],
     )
 
+    enriched_repository_results = [er.result() for er in enriched_repositories]
+    github.raise_if_rate_limit_abort(enriched_repository_results)
+
     # Replace enriched repositories back into possible combinations
     print("Replacing enriched repositories back into possible combinations...")
     possible_combinations_with_enriched_repos = (
         _replace_enriched_repositories_in_possible_combinations(
             unchecked_possible_combinations=unchecked_possible_combinations,
-            enriched_repositories=[er.result() for er in enriched_repositories],
+            enriched_repositories=enriched_repository_results,
         )
     )
 
@@ -1049,6 +1048,7 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     print("Collecting and merging article + repository processing results...")
     gathered_article_results = [uapf.result() for uapf in updated_article_processing_futures]
     gathered_repo_results = [ugf.result() for ugf in updated_github_futures]
+    github.raise_if_rate_limit_abort(gathered_repo_results)
 
     # Merge: take article data from article results, repo data from repo results
     ready_for_storage = []
@@ -1122,12 +1122,14 @@ def _snowball_sampling_discovery_flow(  # noqa: C901
     # Match devs and researchers
     print("Matching developers and researchers...")
     dev_researcher_futures = match_devs_and_researchers_wrapped_task.map(
-        pair=stored_pairs,
+        pairs=_batched_lists(stored_pairs, author_developer_matching_batch_size),
     )
 
     # Store the dev-researcher links
     print("Storing developer-researcher links...")
-    gathered_dev_researcher_futures = [drf.result() for drf in dev_researcher_futures]
+    gathered_dev_researcher_futures = [
+        result for future in dev_researcher_futures for result in future.result()
+    ]
     stored_dev_researchers = []
     for drf in gathered_dev_researcher_futures:
         if isinstance(drf, types.ErrorResult):
@@ -1190,6 +1192,7 @@ def snowball_sampling_discovery(
     article_repository_allowed_datetime_difference_negative: str = "73 days",
     author_developer_links_batch_size: int = 24,
     article_repository_matching_batch_size: int = 32,
+    author_developer_matching_batch_size: int = 32,
     ignore_forks: bool = True,
     ignorable_doi_spans: list[str] = ignorable_doi_spans_default,
     use_coiled: bool = False,
@@ -1259,6 +1262,7 @@ def snowball_sampling_discovery(
     print(f"Coiled Region: {coiled_region}")
     print(f"GitHub Token Count: {n_github_tokens}")
     print(f"Open Alex Token Count: {n_open_alex_tokens}")
+    print(f"Author-Developer Matching Batch Size: {author_developer_matching_batch_size}")
     print(f"Extended Processing: {extended_processing}")
     print("-" * 80)
 
@@ -1328,8 +1332,11 @@ def snowball_sampling_discovery(
             link.author_developer_link_id: 0 for link in author_developer_link_batch
         }
 
+        batch_index = author_developer_index // author_developer_links_batch_size
+
         try:
-            # Start the flow
+            # Start the flow, counting this batch's API calls from a clean slate
+            api_stats.take()
             batch_link_counts = _snowball_sampling_discovery_flow(
                 author_developer_links=author_developer_link_batch,
                 iteration=iteration,
@@ -1340,6 +1347,7 @@ def snowball_sampling_discovery(
                     article_respository_allowed_datetime_difference_positive_td
                 ),
                 article_repository_matching_batch_size=article_repository_matching_batch_size,
+                author_developer_matching_batch_size=author_developer_matching_batch_size,
                 ignore_forks=ignore_forks,
                 ignorable_doi_spans=ignorable_doi_spans,
                 database_path=database_path,
@@ -1350,6 +1358,13 @@ def snowball_sampling_discovery(
                 semantic_scholar_api_key=semantic_scholar_api_key,
                 extended_processing=extended_processing,
             )
+            print(f"Batch {batch_index} api stats: {json.dumps(api_stats.take())}")
+
+        except github.GitHubRateLimitAbortError as e:
+            # Leave the batch unrecorded so a rerun redoes it, and stop the whole run
+            batch_link_counts = None
+            print(f"Stopping the run on batch {batch_index}: {e}")
+            raise
 
         except Exception as e:
             print(

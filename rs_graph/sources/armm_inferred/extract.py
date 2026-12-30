@@ -25,6 +25,7 @@ from prefect.task_runners import ThreadPoolTaskRunner
 from tqdm import tqdm
 
 from ...bin.pipeline_utils import (
+    CPU_THREADS_PER_MACHINE,
     _close_coiled_clusters,
     _get_small_cpu_api_cluster,
     _wrap_func_with_coiled_prefect_task,
@@ -99,8 +100,8 @@ class Source:
     `list_articles` returns the full-run frame (article_id, source_doi and the fetch keys).
     `fetch` returns the document bytes for a frame row (None when there are none) and `read`
     turns them into a Paper. `read` runs even without bytes, so a source can still return the
-    links its platform records. A source that fetches in bulk (arXiv's tars) sets
-    `read_in_bulk` instead of `fetch`/`read`.
+    links its platform records. A source that fetches in bulk (arXiv's tars, Europe PMC's bulk
+    files) sets `read_in_bulk` instead of `fetch`/`read`.
     """
 
     name: str
@@ -398,7 +399,8 @@ def _fetch_chunks_flow(
         fetch_chunk,
         coiled_func_name=f"armm-fetch-{source.name}",
         coiled_kwargs=_get_small_cpu_api_cluster(
-            n_workers=n_workers,
+            concurrent_tasks=n_workers,
+            threads_per_machine=CPU_THREADS_PER_MACHINE,
             use_coiled=use_coiled,
             # The S3 buckets are in us-east-1
             coiled_region=S3_COILED_REGION if source.reads_from_s3 else coiled_region,

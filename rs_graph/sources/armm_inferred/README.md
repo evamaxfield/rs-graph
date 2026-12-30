@@ -49,6 +49,30 @@ every raw link with the text around it (`links/`) and every published-DOI lookup
 (`api-responses/`). The published-DOI lookups cache their answers, one file per key, in
 `research/rs-graph-armm-inferred-cache/` (`api_cache.py`).
 
+### Europe PMC's bulk files are downloaded with curl first
+
+Europe PMC preprints are read from Europe PMC's full-text dump
+(`https://ftp.ebi.ac.uk/pub/databases/pmc/preprints/`, eight `PPR<first>_PPR<last>.xml.gz`
+files and `pprid.txt.gz`, about 1.6 GB), not the REST API. `europepmc.bulk_files` can download
+them itself, but EBI's HTTPS server often refuses connections or drops transfers partway
+(their side, not a block on us), and one refusal fails a whole chunk. So download them with curl
+before running `extract-links europepmc`: over plain HTTP, one file at a time, resuming partial
+files. The 2026-12-30 run read a dump dated 2026-12-26 and finished all 79 chunks in 25 minutes:
+
+```bash
+B=../rs-graph-europepmc/cache/preprints-fulltext   # europepmc.BULK_FOLDER, beside this repo
+U=http://ftp.ebi.ac.uk/pub/databases/pmc/preprints
+mkdir -p $B
+for f in $(curl -fsS --retry 5 --retry-delay 60 $U/ | grep -o 'PPR[0-9]*_PPR[0-9]*\.xml\.gz' | sort -u) pprid.txt.gz; do
+  [ -f $B/$f ] && continue
+  curl -fsS -C - --retry 30 --retry-all-errors --retry-delay 60 -o $B/$f.part $U/$f \
+    && gzip -t $B/$f.part && mv $B/$f.part $B/$f
+done
+```
+
+`pprid.txt.gz` comes last because its presence tells `bulk_files` the dump is complete. A newer
+dump goes in a new folder, so a rerun reads the same files.
+
 ## Ingesting
 
 ```bash
@@ -81,7 +105,9 @@ once in each), the flow does:
    are fetched from OpenAlex, falling back to the alternate DOIs. A repository already in the
    database is rebuilt from it likewise (`db_utils.get_stored_repositories`), README and commit
    count included, with no GitHub call. A dry run has no database, so everything comes from
-   the APIs. Non-matches and 404s are never stored, so they are looked up again when they recur.
+   the APIs. Non-matches are never stored, so they are looked up again when they recur.
+   Repositories that returned 404 are saved in `missing-repositories.parquet` and skipped on
+   later batches and runs.
 4. Join the results onto the pairs and summarize errors. A paper's alternate DOIs are every
    other DOI it is known by (its first row's alternates, Semantic Scholar's resolved DOI and
    the one OpenAlex lacked), never the stored DOI itself.
@@ -94,10 +120,14 @@ once in each), the flow does:
    empty ones, and gets no call. Then one profile lookup per unique contributor login in the
    batch, skipping developer accounts the database already holds.
 8. Store each match with its confidence (`db_utils.store_full_details`).
-9. Match developers and researchers (the ADAMM) and store the links.
+9. Match developers and researchers (the ADAMM) and store the links. Pairs go to the
+   `gpu_cluster` in groups of `--author-developer-matching-batch-size` (32 by default), and
+   each group is scored in one model call.
 10. Record the batch's rows in the processed-rows cache, so a rerun skips them. A batch is
     recorded even when it raised an error (as in the snowball sampling pipeline), but not when
-    Ctrl+C stopped it, so it is redone.
+    Ctrl+C stopped it, or when GitHub asked for a wait over 20 minutes (which stops the whole
+    run), so it is redone. Each batch also prints a `Batch N api stats:` line with its API call
+    counts.
 
 Every match is stored whatever its confidence, so it can be subset later. A paper may have
 several repositories and a repository several papers. Results go to
@@ -121,7 +151,8 @@ Each `<source>.py` fills in an `extract.Source` and ends with
   bioRxiv's and medRxiv's are packages, and `extract.keep_latest_version` keeps the newest per
   DOI);
 - `fetch(row)` returns the document's bytes and `read(row, data)` turns them into a
-  `documents.Paper`; or `read_in_bulk(rows, workers)` for arXiv;
+  `documents.Paper`; or `read_in_bulk(rows, workers)` for arXiv and Europe PMC (which reads its bulk
+  files and falls back to the API for preprints they lack);
 - `published_dois(rows, cache_dir, responses)` finds the published version's DOI;
 - `chunk_size` (frame rows per chunk) and `reads_from_s3` (run the fetch on many Coiled
   workers in `us-east-1`).

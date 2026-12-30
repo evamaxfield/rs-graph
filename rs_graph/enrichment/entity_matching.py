@@ -15,11 +15,18 @@ from ..db import models as db_models
 
 HF_CACHE_DIR = os.getenv("HF_CACHE_DIR", "/tmp/hf-cache")
 
+# Number of texts per GPU forward pass of the dev-author model
+DEV_AUTHOR_MODEL_BATCH_SIZE = 64
+
+# Number of texts per GPU forward pass of the article-repository model (long texts, so fewer)
+ARTICLE_REPO_MODEL_BATCH_SIZE = 16
+
 
 @lru_cache(maxsize=1)
 def _get_dev_author_model():
     return dev_author_em.load_dev_author_em_model(
         cache_dir=HF_CACHE_DIR,
+        batch_size=DEV_AUTHOR_MODEL_BATCH_SIZE,
     )
 
 
@@ -28,51 +35,50 @@ def _get_article_repo_model():
     return binary_article_repo_em.load_binary_article_repository_em_model(
         model_choice="optimized",
         cache_dir=HF_CACHE_DIR,
+        batch_size=ARTICLE_REPO_MODEL_BATCH_SIZE,
     )
 
 
 ###############################################################################
 
 
-def match_devs_and_researchers(
-    pair: types.StoredRepositoryDocumentPair | types.ErrorResult,
-) -> types.StoredRepositoryDocumentPair | types.ErrorResult:
-    if isinstance(pair, types.ErrorResult):
-        return pair
+def _match_stored_pairs(pairs: list[types.StoredRepositoryDocumentPair]) -> None:
+    """Match devs and researchers for all pairs in one model call, raising on failure."""
+    if not pairs:
+        return
 
-    try:
-        # Get start time
-        start_time = time.perf_counter()
+    # Get start time
+    start_time = time.perf_counter()
 
-        # Get the model details
-        model_details = dev_author_em.get_model_details()
+    # Get the model details
+    model_details = dev_author_em.get_model_details()
 
-        # Convert db types to ml ready types and create LUTs
-        dev_username_to_dev_details = {
-            dev_account_model.username: (
-                dev_author_em.DeveloperDetails(
-                    username=dev_account_model.username,
-                    name=dev_account_model.name,
-                    email=dev_account_model.email,
-                )
+    # Per-pair look-ups that turn the model's matches back into database rows
+    devs_per_pair = [{d.username: d for d in pair.developer_account_models} for pair in pairs]
+    researchers_per_pair = [{r.name: r for r in pair.researcher_models} for pair in pairs]
+
+    # Predict matches for all pairs in one batched model call
+    matches_per_pair = dev_author_em.match_dev_author_groups(
+        [
+            dev_author_em.DevAuthorGroup(
+                devs=[
+                    dev_author_em.DeveloperDetails(
+                        username=d.username, name=d.name, email=d.email
+                    )
+                    for d in devs.values()
+                ],
+                authors=list(researchers),
             )
-            for dev_account_model in pair.developer_account_models
-        }
-        dev_username_to_dev_model = {
-            dev_account_model.username: dev_account_model
-            for dev_account_model in pair.developer_account_models
-        }
-        researcher_name_to_researcher_model = {
-            researcher.name: researcher for researcher in pair.researcher_models
-        }
+            for devs, researchers in zip(devs_per_pair, researchers_per_pair, strict=True)
+        ],
+        loaded_dev_author_em_model=_get_dev_author_model(),
+    )
 
-        # Predict matches
-        matches = dev_author_em.match_devs_and_authors(
-            devs=list(dev_username_to_dev_details.values()),
-            authors=list(researcher_name_to_researcher_model.keys()),
-            loaded_dev_author_em_model=_get_dev_author_model(),
-        )
+    elapsed_seconds = time.perf_counter() - start_time
 
+    for pair, matches, dev_username_to_dev_model, researcher_name_to_researcher_model in zip(
+        pairs, matches_per_pair, devs_per_pair, researchers_per_pair, strict=True
+    ):
         # Create the linked pairs
         linked_dev_researcher_pairs: list[db_models.ResearcherDeveloperAccountLink] = []
         for matched_dev_author in matches:
@@ -99,12 +105,16 @@ def match_devs_and_researchers(
         # Attach
         pair.researcher_developer_links = linked_dev_researcher_pairs
 
-        # Get end time
-        end_time = time.perf_counter()
+        # The group's time is split evenly across its pairs
+        pair.author_developer_matching_time_seconds = elapsed_seconds / len(pairs)
 
-        # Attach processing time
-        pair.author_developer_matching_time_seconds = end_time - start_time
 
+def _match_one_pair(
+    pair: types.StoredRepositoryDocumentPair,
+) -> types.StoredRepositoryDocumentPair | types.ErrorResult:
+    """Match devs and researchers for a single pair, returning an error result on failure."""
+    try:
+        _match_stored_pairs([pair])
         return pair
 
     except Exception as e:
@@ -115,6 +125,21 @@ def match_devs_and_researchers(
             error=str(e),
             traceback=traceback.format_exc(),
         )
+
+
+def match_devs_and_researchers(
+    pairs: list[types.StoredRepositoryDocumentPair | types.ErrorResult],
+) -> list[types.StoredRepositoryDocumentPair | types.ErrorResult]:
+    try:
+        _match_stored_pairs([pair for pair in pairs if not isinstance(pair, types.ErrorResult)])
+        return pairs
+
+    except Exception:
+        # One bad pair fails the shared call, so retry each pair alone
+        return [
+            pair if isinstance(pair, types.ErrorResult) else _match_one_pair(pair)
+            for pair in pairs
+        ]
 
 
 def to_inference_ready_pair(

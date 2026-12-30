@@ -7,21 +7,23 @@ import socket
 import threading
 import time
 import traceback
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
+from typing import Any
+from urllib.error import HTTPError
 
-import backoff
 import requests
 from cachetools import LRUCache, cached
 from cachetools.keys import hashkey
 from dataclasses_json import DataClassJsonMixin
 from dotenv import load_dotenv
-from fastcore.net import HTTP403ForbiddenError  # type: ignore[import-not-found,attr-defined]
 from ghapi.all import GhApi, paged
 
 from .. import types
 from ..db import models as db_models
+from ..utils import api_stats
 from ..utils.github_token_names import github_token_name
 
 ###############################################################################
@@ -44,6 +46,12 @@ GITHUB_SOCKET_TIMEOUT_SECONDS = 60
 # (distinct-account) tokens, not by this sleep.
 GITHUB_API_SLEEP_SECONDS = 0.1
 
+# On a rate limit, wait at least this long (or what GitHub asks for) and retry, up to this
+# many tries; a wait over the max means something is really wrong, so the run stops
+GITHUB_RATE_LIMIT_WAIT_SECONDS = 60
+GITHUB_RATE_LIMIT_MAX_WAIT_SECONDS = 20 * 60
+GITHUB_RATE_LIMIT_TRIES = 3
+
 
 @dataclass
 class RepoContributorInfoSimple(DataClassJsonMixin):
@@ -60,6 +68,57 @@ class RepoContributorInfo(DataClassJsonMixin):
     email: str | None
 
 
+class GitHubRateLimitAbortError(Exception):
+    """GitHub asked for a wait too long to sit out; the whole run should stop."""
+
+
+def raise_if_rate_limit_abort(results: Iterable[Any]) -> None:
+    """Stop the run if any error result (alone or in a list) is a too-long GitHub wait."""
+    for result in results:
+        for item in result if isinstance(result, list) else [result]:
+            if (
+                isinstance(item, types.ErrorResult)
+                and GitHubRateLimitAbortError.__name__ in item.traceback
+            ):
+                raise GitHubRateLimitAbortError(f"{item.identifier}: {item.error}")
+
+
+def _rate_limit_wait_seconds(headers: Any) -> float:
+    """Return the wait: `retry-after`, else the reset time if out of requests, at least 60 s."""
+    wait = float(GITHUB_RATE_LIMIT_WAIT_SECONDS)
+    if headers.get("retry-after"):
+        wait = max(wait, float(headers["retry-after"]))
+    elif headers.get("x-ratelimit-remaining") == "0" and headers.get("x-ratelimit-reset"):
+        wait = max(wait, float(headers["x-ratelimit-reset"]) - time.time())
+    return wait
+
+
+class _CountingGhApi(GhApi):
+    """A GhApi that counts every request and its failures, and waits out rate limits."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        for attempt in range(1, GITHUB_RATE_LIMIT_TRIES + 1):
+            api_stats.record("github", "requests")
+            try:
+                return super().__call__(*args, **kwargs)
+            except HTTPError as error:
+                kind = api_stats.record_status("github", error.code, str(error.msg))
+                if kind not in ("rate_limited", "secondary_limit"):
+                    raise
+                wait = _rate_limit_wait_seconds(error.headers)
+                if wait > GITHUB_RATE_LIMIT_MAX_WAIT_SECONDS:
+                    raise GitHubRateLimitAbortError(
+                        f"GitHub asked to wait {wait:.0f} s ({kind}); stopping the run"
+                    ) from error
+                if attempt == GITHUB_RATE_LIMIT_TRIES:
+                    raise
+                api_stats.record("github", "retries")
+                time.sleep(wait)
+            except Exception:
+                api_stats.record("github", "other_error")
+                raise
+
+
 def _setup_gh_api(github_api_key: str | None = None) -> GhApi:
     """Create a GitHub API object."""
     # Bound every subsequent (blocking, urllib-backed) GitHub request so a
@@ -68,20 +127,15 @@ def _setup_gh_api(github_api_key: str | None = None) -> GhApi:
 
     # Setup API
     if github_api_key:
-        api = GhApi(token=github_api_key)
+        api = _CountingGhApi(token=github_api_key)
     else:
         # Load env
         load_dotenv()
-        api = GhApi()
+        api = _CountingGhApi()
 
     return api
 
 
-@backoff.on_exception(  # type: ignore[misc]
-    backoff.expo,
-    (HTTP403ForbiddenError),
-    max_time=16,
-)
 @cached(  # type: ignore[misc]
     cache=LRUCache(maxsize=2**12),
     key=lambda login, **kwargs: hashkey(login),  # Only cache by login
@@ -108,11 +162,6 @@ def _get_user_info_from_login(
     )
 
 
-@backoff.on_exception(
-    backoff.expo,
-    (HTTP403ForbiddenError),
-    max_time=16,
-)
 def get_repo_contributors(
     repo_parts: types.RepoParts | None,
     github_api_key: str | None = None,
@@ -247,6 +296,9 @@ def process_github_repo(  # noqa: C901
                 # Decode the content
                 repo_readme = base64.b64decode(repo_readme_response["content"]).decode("utf-8")
 
+            except GitHubRateLimitAbortError:
+                raise
+
             except Exception:
                 repo_readme = None
 
@@ -302,6 +354,7 @@ def process_github_repo(  # noqa: C901
                     headers=(
                         {"Authorization": f"Bearer {github_api_key}"} if github_api_key else {}
                     ),
+                    hooks=api_stats.count_responses("github"),
                 )
 
                 # Raise for status
@@ -321,6 +374,9 @@ def process_github_repo(  # noqa: C901
                     commits_count = int(last_page_url.split("page=")[-1])
                 else:
                     commits_count = None
+
+            except GitHubRateLimitAbortError:
+                raise
 
             except Exception:
                 processed_at_sha = None
@@ -392,6 +448,9 @@ def process_github_repo(  # noqa: C901
                             bytes_of_code=file.get("size", 0),
                         )
                     )
+
+            except GitHubRateLimitAbortError:
+                raise
 
             except Exception as e:
                 # Ignore the error if the tree cannot be fetched

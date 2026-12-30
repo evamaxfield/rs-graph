@@ -9,15 +9,18 @@ import time
 import traceback
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Self
 
 import pyalex
 import requests
 from cachetools import LRUCache, cached
 from cachetools.keys import hashkey
+from urllib3.response import BaseHTTPResponse
+from urllib3.util import Retry
 
 from .. import types
 from ..db import models as db_models
+from ..utils import api_stats
 from ..utils.identifier_normalization import normalize_doi
 
 #######################################################################################
@@ -63,6 +66,26 @@ def _require_field(data: dict, field: str, context: str) -> Any:
 
 OPEN_ALEX_API_CALL_COUNT = 0
 
+# OpenAlex allows 30 requests per second per key; 27 leaves 10% headroom. The throttle is per
+# process, and the cluster has one machine per key, so on average each key stays near 27.
+OPEN_ALEX_MAX_REQUESTS_PER_SECOND = 27
+_open_alex_next_request_time = 0.0
+_open_alex_throttle_lock = threading.Lock()
+
+
+def _wait_for_open_alex_slot() -> None:
+    """Block until this thread's turn, so the process stays under the per-key request rate."""
+    global _open_alex_next_request_time
+    with _open_alex_throttle_lock:
+        now = time.monotonic()
+        wait = _open_alex_next_request_time - now
+        _open_alex_next_request_time = max(now, _open_alex_next_request_time) + (
+            1 / OPEN_ALEX_MAX_REQUESTS_PER_SECOND
+        )
+    if wait > 0:
+        time.sleep(wait)
+
+
 # pyalex (0.20) exposes no request-timeout config and uses requests with no
 # timeout, so a stalled OpenAlex connection blocks the worker thread forever
 # (its retries only fire on HTTP error codes, never on a read that never
@@ -72,6 +95,47 @@ OPEN_ALEX_API_CALL_COUNT = 0
 # set a generous process-wide default. It is a per-read idle timeout, so slow
 # paginated responses are unaffected; only true stalls are cut off.
 OPEN_ALEX_SOCKET_TIMEOUT_SECONDS = 60
+
+
+class _CountingRetry(Retry):
+    """A urllib3 Retry that counts every retried or failed attempt in api_stats."""
+
+    def increment(
+        self,
+        method: str | None = None,
+        url: str | None = None,
+        response: BaseHTTPResponse | None = None,
+        error: Exception | None = None,
+        _pool: Any = None,
+        _stacktrace: Any = None,
+    ) -> Self:
+        api_stats.record("openalex", "retries")
+        if response is not None:
+            # A retried response never reaches the session's response hook, so count it here
+            api_stats.record("openalex", "requests")
+            api_stats.record_status("openalex", response.status)
+        else:
+            api_stats.record("openalex", "other_error")
+        return super().increment(method, url, response, error, _pool, _stacktrace)
+
+    def sleep(self, response: BaseHTTPResponse | None = None) -> None:
+        """Back off, then take a throttle slot, so retries stay under the request rate too."""
+        super().sleep(response)
+        _wait_for_open_alex_slot()
+
+
+def _get_counting_requests_session() -> requests.Session:
+    """Make pyalex's retrying session, but with its requests and errors counted."""
+    session = requests.Session()
+    retries = _CountingRetry(
+        total=pyalex.config.max_retries,
+        backoff_factor=pyalex.config.retry_backoff_factor,
+        status_forcelist=pyalex.config.retry_http_codes,
+        allowed_methods={"GET"},
+    )
+    session.mount("https://", requests.adapters.HTTPAdapter(max_retries=retries))
+    session.hooks = api_stats.count_responses("openalex")
+    return session
 
 
 def _setup_open_alex(open_alex_token: str) -> None:
@@ -86,7 +150,11 @@ def _setup_open_alex(open_alex_token: str) -> None:
     # Add retries
     pyalex.config.max_retries = 3
     pyalex.config.retry_backoff_factor = 0.5
-    pyalex.config.retry_http_codes = [429, 500, 503]
+    # 502 and 504 are the gateway errors OpenAlex's proxy returns under load; pyalex skips them
+    pyalex.config.retry_http_codes = [429, 500, 502, 503, 504]
+
+    # pyalex looks this function up on every query, so this counts all OpenAlex requests
+    pyalex.api._get_requests_session = _get_counting_requests_session
 
 
 def _increment_call_count_and_check() -> None:
@@ -173,8 +241,8 @@ def _increment_call_count_and_check() -> None:
     # Increment count
     OPEN_ALEX_API_CALL_COUNT += 1
 
-    # Sleep for 0.05 seconds to stay within rate limit of 100 requests per second
-    time.sleep(0.05)
+    # Space requests out to stay within the rate limit
+    _wait_for_open_alex_slot()
 
 
 #######################################################################################
@@ -212,7 +280,13 @@ def get_updated_doi_from_semantic_scholar(
         params = {"fields": "externalIds"}
 
         # Make request
-        response = requests.get(url, headers=headers, params=params, timeout=10)
+        response = requests.get(
+            url,
+            headers=headers,
+            params=params,
+            timeout=10,
+            hooks=api_stats.count_responses("semantic_scholar"),
+        )
         if response.status_code == 404:
             return doi
 
@@ -260,6 +334,7 @@ def get_semantic_scholar_papers_batch(
                 params={"fields": "externalIds"},
                 json={"ids": chunk},
                 timeout=30,
+                hooks=api_stats.count_responses("semantic_scholar"),
             )
             # Rate limit: one sleep per batch request
             time.sleep(3.05 if not api_key else 1.05)
