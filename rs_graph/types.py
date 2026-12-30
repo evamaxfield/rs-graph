@@ -215,16 +215,6 @@ class UncheckedPossibleAuthorArticleAndDeveloperRepositoryPair(DataClassJsonMixi
 
 
 @dataclass
-class AuthorArticleAndDeveloperRepositoryPairPreppedForMatching(DataClassJsonMixin):
-    author_developer_link_id: int
-    article_doi: str
-    repository_identifier: str
-    author_article: AuthorArticleDetails
-    developer_repository: DeveloperRepositoryDetails
-    inference_ready_pair: binary_article_repo_em.InferenceReadyArticleRepositoryPair
-
-
-@dataclass
 class MatchedAuthorArticleAndDeveloperRepositoryPair(DataClassJsonMixin):
     author_developer_link_id: int
     article_doi: str
