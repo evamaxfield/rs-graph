@@ -340,6 +340,9 @@ def get_semantic_scholar_papers_batch(
             time.sleep(3.05 if not api_key else 1.05)
             response.raise_for_status()
             papers = response.json()
+            # A short answer would pair later papers with the wrong IDs, so treat it as failed
+            if len(papers) != len(chunk):
+                raise ValueError(f"Semantic Scholar answered {len(papers)} of {len(chunk)} IDs")
             results.extend(
                 paper["externalIds"] if paper and paper.get("externalIds") else None
                 for paper in papers
