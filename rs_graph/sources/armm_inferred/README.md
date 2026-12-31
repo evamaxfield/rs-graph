@@ -120,10 +120,9 @@ once in each), the flow does:
    empty ones, and gets no call. Then one profile lookup per unique contributor login in the
    batch, skipping developer accounts the database already holds.
 8. Store each match with its confidence (`db_utils.store_full_details`).
-9. Match developers and researchers (the ADAMM) and store the links. Matches are split into
-   four groups per GPU worker (`ADAMM_TASKS_PER_GPU`), balanced by their number of
-   developer-author combinations. Each group is stored, then sent to the `gpu_cluster` as one
-   model call while the next group is stored; the links are stored once every group is back.
+9. Match developers and researchers (the ADAMM) and store the links. Pairs go to the
+   `gpu_cluster` in one group per GPU worker, balanced by their number of developer-author
+   combinations, and each group is scored in one model call.
 10. Record the batch's rows. After storage they go to the processed-rows cache, so a rerun
     skips them; a pair whose storage failed alone is skipped, with its reason in
     `pair-errors.parquet`, and the rest of the batch counts. If a whole step fails (the flow

@@ -73,8 +73,6 @@ NON_MATCH_PREDICTIONS_FILE_NAME = "non-match-predictions.parquet"
 PROCESSED_ROWS_FILE_NAME = "processed-rows.parquet"
 MISSING_REPOSITORIES_FILE_NAME = "missing-repositories.parquet"
 WARM_UP_TIMEOUT_SECONDS = 1800
-# ADAMM tasks per GPU machine, so the first can start while later pairs are still being stored
-ADAMM_TASKS_PER_GPU = 4
 # GitHub's hourly request limit per token, and the share of it the run is paced to
 GITHUB_REQUESTS_PER_TOKEN_PER_HOUR = 5000
 GITHUB_PACING_SHARE = 0.85
@@ -916,57 +914,56 @@ def _armm_inferred_source_flow(  # noqa: C901
         "repositories_stage_two_skipped": len(all_matched_repositories)
         - len(repositories_to_complete),
         **contributor_counts,
-        "stored": 0,
         "api_stats": {"lookup": lookup_api_stats, "details": details_api_stats},
     }
     if database_path is None:
         return counts
 
-    # Steps 8-9: store the matches and match developers and researchers (the ADAMM); each
-    # group's ADAMM starts on the GPUs while the next group is still being stored
-    print("Storing full details of article-repository pairs and matching developers...")
-    dev_researcher_futures = []
-    for group in _balanced_lists(
-        ready_for_storage, ADAMM_TASKS_PER_GPU * gpu_workers, weight=_adamm_combinations
-    ):
-        stored_pairs: list[types.StoredRepositoryDocumentPair] = []
-        for pair in group:
-            # Pairs may share models, and storing a pair fills in the models' database IDs; a
-            # pickle round trip copies them, where deepcopy breaks the SQLAlchemy state
-            # (inserts NULLs)
-            stored_pair = db_utils.store_full_details(
-                pair=pickle.loads(pickle.dumps(pair)), database_path=database_path
+    # Step 8: store the matches
+    print("Storing full details of article-repository pairs...")
+    stored_pairs: list[types.StoredRepositoryDocumentPair] = []
+    for pair in ready_for_storage:
+        # Pairs may share models, and storing a pair fills in the models' database IDs; a pickle
+        # round trip copies them, where deepcopy breaks the SQLAlchemy state (inserts NULLs)
+        stored_pair = db_utils.store_full_details(
+            pair=pickle.loads(pickle.dumps(pair)), database_path=database_path
+        )
+        if isinstance(stored_pair, types.ErrorResult):
+            print(
+                f"Error storing full details for {stored_pair.identifier}: {stored_pair.error}"
             )
-            if isinstance(stored_pair, types.ErrorResult):
-                print(
-                    f"Error storing full details for {stored_pair.identifier}: "
-                    f"{stored_pair.error}"
-                )
-                # Only this pair is lost, so keep its reason in a file and go on with the batch
-                resolved_doi, repository_key = _stored_key(pair)
-                _append_rows_to_parquet(
-                    [
-                        {
-                            "paper_doi": resolved_doi,
-                            "github_link": f"https://github.com/{repository_key}",
-                            "step": stored_pair.step,
-                            "error": stored_pair.error,
-                            "batch_index": batch_index,
-                            "timestamp": datetime.now(UTC),
-                        }
-                    ],
-                    results_folder / PAIR_ERRORS_FILE_NAME,
-                )
-            else:
-                stored_pairs.append(stored_pair)
-        counts["stored"] += len(stored_pairs)
-        if stored_pairs:
-            dev_researcher_futures.append(
-                match_devs_and_researchers_task.submit(pairs=stored_pairs)
+            # Only this pair is lost, so keep its reason in a file and go on with the batch
+            resolved_doi, repository_key = _stored_key(pair)
+            _append_rows_to_parquet(
+                [
+                    {
+                        "paper_doi": resolved_doi,
+                        "github_link": f"https://github.com/{repository_key}",
+                        "step": stored_pair.step,
+                        "error": stored_pair.error,
+                        "batch_index": batch_index,
+                        "timestamp": datetime.now(UTC),
+                    }
+                ],
+                results_folder / PAIR_ERRORS_FILE_NAME,
             )
+        else:
+            stored_pairs.append(stored_pair)
+    counts["stored"] = len(stored_pairs)
 
-    # Store the links once every group is stored, so database writes stay in one thread
-    print("Storing developer-researcher links...")
+    # Step 9: match developers and researchers (the ADAMM) and store the links; a failed GPU
+    # task raises from `future.result()` below, which fails the batch
+    print("Matching developers and researchers...")
+    dev_researcher_futures = match_devs_and_researchers_task.map(
+        pairs=_balanced_lists(
+            stored_pairs,
+            gpu_workers,
+            # Combinations scored per pair, which varies from a few to thousands
+            weight=lambda pair: (
+                len(pair.developer_account_models) * len(pair.researcher_models)
+            ),
+        ),
+    )
     for future in dev_researcher_futures:
         for dev_researcher_result in future.result():
             if isinstance(dev_researcher_result, types.ErrorResult):
@@ -1081,15 +1078,6 @@ def _record_failed_rows(
             for row in row_batch
         ],
         failed_rows_file,
-    )
-
-
-def _adamm_combinations(pair: types.ExpandedRepositoryDocumentPair) -> int:
-    """Count the developer-author combinations the ADAMM scores for a pair."""
-    assert pair.github_results is not None
-    assert pair.open_alex_results is not None
-    return len(pair.github_results.repository_contributor_details or []) * len(
-        pair.open_alex_results.researcher_details or []
     )
 
 
