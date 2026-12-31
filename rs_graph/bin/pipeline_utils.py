@@ -29,7 +29,7 @@ CPU_THREADS_PER_MACHINE = 4
 # each key near 27 requests per second on average (see enrichment/article.py)
 OPEN_ALEX_VM_TYPE = "t4g.2xlarge"
 OPEN_ALEX_CONCURRENT_REQUESTS_PER_KEY = 16
-GITHUB_CONCURRENT_REQUESTS_PER_TOKEN = 3
+GITHUB_CONCURRENT_REQUESTS_PER_TOKEN = 4
 
 ###############################################################################
 

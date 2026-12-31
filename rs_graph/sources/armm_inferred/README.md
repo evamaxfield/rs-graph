@@ -98,7 +98,8 @@ once in each), the flow does:
 3. Stage-one lookups, once per unique paper and once per unique repository (GitHub metadata,
    README, commit count), on the `open_alex_cluster` and `github_cluster` at the same time.
    Every paper first goes through Semantic Scholar DOI resolution, stored or not, to catch a
-   published version. A paper whose resolved DOI, given DOI or any alternate DOI is already in
+   published version; it starts as soon as the batch's papers are known, in a thread beside the
+   GitHub lookups. A paper whose resolved DOI, given DOI or any alternate DOI is already in
    the database (from any earlier batch, run or source) is rebuilt from it
    (`db_utils.get_stored_papers`) and used as stored, title and abstract included, with no
    OpenAlex call; the DOIs it was found under are added to it as alternate DOIs. Other papers
@@ -120,14 +121,24 @@ once in each), the flow does:
    empty ones, and gets no call. Then one profile lookup per unique contributor login in the
    batch, skipping developer accounts the database already holds.
 8. Store each match with its confidence (`db_utils.store_full_details`).
-9. Match developers and researchers (the ADAMM) and store the links. Pairs go to the
-   `gpu_cluster` in one group per GPU worker, balanced by their number of developer-author
-   combinations, and each group is scored in one model call.
+9. Match developers and researchers (the ADAMM) and store the links. Matches are split into
+   four groups per GPU worker (`ADAMM_TASKS_PER_GPU`), balanced by their number of
+   developer-author combinations. Each group is stored, then sent to the `gpu_cluster` as one
+   model call while the next group is stored; the links are stored once every group is back.
 10. Record the batch's rows in the processed-rows cache, so a rerun skips them. A batch is
     recorded even when it raised an error (as in the snowball sampling pipeline), but not when
     Ctrl+C stopped it, or when GitHub asked for a wait over 20 minutes (which stops the whole
     run), so it is redone. Each batch also prints a `Batch N api stats:` line with its API call
     counts.
+11. Keep the run within GitHub's hourly quota. After each batch and its 1 s pause, wait until
+    the batch's GitHub requests (lookups plus details) average at most `--github-pacing-share`
+    (0.85) of the tokens' 5,000 an hour, printing `Batch N github pacing: ...`. Then ask GitHub
+    for each token's remaining requests (`GET /rate_limit`, not counted against the quota),
+    printing `Batch N github remaining: ...`. If any token is under
+    `--github-pause-below-share` (0.10) of its limit, print `Batch N github pause: ...` and wait
+    for the latest of those resets. Ctrl+C ends either wait.
+
+`--gpu-workers` defaults to 4 GPU machines.
 
 Every match is stored whatever its confidence, so it can be subset later. A paper may have
 several repositories and a repository several papers. Results go to

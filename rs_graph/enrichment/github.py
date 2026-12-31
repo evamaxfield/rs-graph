@@ -119,6 +119,13 @@ class _CountingGhApi(GhApi):
                 raise
 
 
+def get_core_rate_limit(github_api_key: str) -> tuple[int, int, float]:
+    """Return a token's (remaining, limit, reset time); this call is not counted by GitHub."""
+    # A plain GhApi, not the counting one, so the check stays out of the batch's api stats
+    core = GhApi(token=github_api_key).rate_limit.get().resources.core
+    return core.remaining, core.limit, float(core.reset)
+
+
 def _setup_gh_api(github_api_key: str | None = None) -> GhApi:
     """Create a GitHub API object."""
     # Bound every subsequent (blocking, urllib-backed) GitHub request so a

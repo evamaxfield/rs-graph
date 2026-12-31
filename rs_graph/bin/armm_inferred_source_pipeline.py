@@ -30,7 +30,7 @@ from typing import Any
 import polars as pl
 import typer
 from dotenv import load_dotenv
-from gh_tokens_loader import GitHubTokensCycler
+from gh_tokens_loader import GitHubTokensCycler, load_gh_tokens
 from prefect import flow, unmapped
 from sci_soft_models import binary_article_repo_em
 from tqdm import tqdm
@@ -72,6 +72,13 @@ NON_MATCH_PREDICTIONS_FILE_NAME = "non-match-predictions.parquet"
 PROCESSED_ROWS_FILE_NAME = "processed-rows.parquet"
 MISSING_REPOSITORIES_FILE_NAME = "missing-repositories.parquet"
 WARM_UP_TIMEOUT_SECONDS = 1800
+# ADAMM tasks per GPU machine, so the first can start while later pairs are still being stored
+ADAMM_TASKS_PER_GPU = 4
+# GitHub's hourly request limit per token, and the share of it the run is paced to
+GITHUB_REQUESTS_PER_TOKEN_PER_HOUR = 5000
+DEFAULT_GITHUB_PACING_SHARE = 0.85
+# A token with less than this share of its hourly limit left pauses the run until it resets
+DEFAULT_GITHUB_PAUSE_BELOW_SHARE = 0.10
 
 ###############################################################################
 # Helpers shared by the steps
@@ -618,6 +625,14 @@ def _armm_inferred_source_flow(  # noqa: C901
     paper_alternate_dois: dict[str, list[str]] = {}
     for pair in pairs:
         paper_alternate_dois.setdefault(pair.paper_doi, pair.paper_alternate_dois or [])
+    # Every paper goes through Semantic Scholar, even one already stored, to catch a newer DOI;
+    # it starts now and runs while the repository lookups are submitted
+    print(f"Resolving {len(paper_alternate_dois)} paper DOIs with Semantic Scholar...")
+    doi_executor = ThreadPoolExecutor(max_workers=1)
+    resolved_dois_future = doi_executor.submit(
+        _resolve_paper_dois_in_batches, list(paper_alternate_dois), semantic_scholar_api_key
+    )
+    doi_executor.shutdown(wait=False)
     unique_repo_parts = {
         _typed_repository_key(pair): pair.repo_parts for pair in pairs if pair.repo_parts
     }
@@ -653,11 +668,7 @@ def _armm_inferred_source_flow(  # noqa: C901
         github_api_key=[next(cycled_github_tokens) for _ in repos_to_look_up],
     )
 
-    # Every paper goes through Semantic Scholar, even one already stored, to catch a newer DOI
-    print(f"Resolving {len(paper_alternate_dois)} paper DOIs with Semantic Scholar...")
-    resolved_dois = _resolve_paper_dois_in_batches(
-        list(paper_alternate_dois), semantic_scholar_api_key
-    )
+    resolved_dois = resolved_dois_future.result()
     if resolved_dois is None:
         resolved_dois = _gather_results(
             list(paper_alternate_dois),
@@ -900,35 +911,38 @@ def _armm_inferred_source_flow(  # noqa: C901
     if database_path is None:
         return counts
 
-    # Step 8: store the matches
-    print("Storing full details of article-repository pairs...")
-    stored_pairs: list[types.StoredRepositoryDocumentPair] = []
-    for pair in ready_for_storage:
-        # Pairs may share models, and storing a pair fills in the models' database IDs; a pickle
-        # round trip copies them, where deepcopy breaks the SQLAlchemy state (inserts NULLs)
-        stored_pair = db_utils.store_full_details(
-            pair=pickle.loads(pickle.dumps(pair)), database_path=database_path
-        )
-        if isinstance(stored_pair, types.ErrorResult):
-            print(
-                f"Error storing full details for {stored_pair.identifier}: {stored_pair.error}"
+    # Steps 8-9: store the matches and match developers and researchers (the ADAMM); each
+    # group's ADAMM starts on the GPUs while the next group is still being stored
+    print("Storing full details of article-repository pairs and matching developers...")
+    dev_researcher_futures = []
+    n_stored = 0
+    for group in _balanced_lists(
+        ready_for_storage, ADAMM_TASKS_PER_GPU * gpu_workers, weight=_adamm_combinations
+    ):
+        stored_pairs: list[types.StoredRepositoryDocumentPair] = []
+        for pair in group:
+            # Pairs may share models, and storing a pair fills in the models' database IDs; a
+            # pickle round trip copies them, where deepcopy breaks the SQLAlchemy state
+            # (inserts NULLs)
+            stored_pair = db_utils.store_full_details(
+                pair=pickle.loads(pickle.dumps(pair)), database_path=database_path
             )
-        else:
-            stored_pairs.append(stored_pair)
-    counts["stored"] = len(stored_pairs)
+            if isinstance(stored_pair, types.ErrorResult):
+                print(
+                    f"Error storing full details for {stored_pair.identifier}: "
+                    f"{stored_pair.error}"
+                )
+            else:
+                stored_pairs.append(stored_pair)
+        n_stored += len(stored_pairs)
+        if stored_pairs:
+            dev_researcher_futures.append(
+                match_devs_and_researchers_task.submit(pairs=stored_pairs)
+            )
+    counts["stored"] = n_stored
 
-    # Step 9: match developers and researchers (the ADAMM) and store the links
-    print("Matching developers and researchers...")
-    dev_researcher_futures = match_devs_and_researchers_task.map(
-        pairs=_balanced_lists(
-            stored_pairs,
-            gpu_workers,
-            # Combinations scored per pair, which varies from a few to thousands
-            weight=lambda pair: (
-                len(pair.developer_account_models) * len(pair.researcher_models)
-            ),
-        ),
-    )
+    # Store the links once every group is stored, so database writes stay in one thread
+    print("Storing developer-researcher links...")
     for future in dev_researcher_futures:
         for dev_researcher_result in future.result():
             if isinstance(dev_researcher_result, types.ErrorResult):
@@ -1006,6 +1020,72 @@ def _read_unprocessed_links(links_parquet_file: str, processed_rows_file: Path) 
     return links_df
 
 
+def _adamm_combinations(pair: types.ExpandedRepositoryDocumentPair) -> int:
+    """Count the developer-author combinations the ADAMM scores for a pair."""
+    assert pair.github_results is not None
+    assert pair.open_alex_results is not None
+    return len(pair.github_results.repository_contributor_details or []) * len(
+        pair.open_alex_results.researcher_details or []
+    )
+
+
+def _github_pacing_wait_seconds(
+    n_requests: int, elapsed_seconds: float, n_tokens: int, pacing_share: float
+) -> float:
+    """Return the wait that keeps a batch's requests within a share of the hourly limit."""
+    minimum_seconds = (
+        n_requests * 3600 / (pacing_share * n_tokens * GITHUB_REQUESTS_PER_TOKEN_PER_HOUR)
+    )
+    return max(0.0, minimum_seconds - elapsed_seconds)
+
+
+def _pace_github_requests(
+    batch_index: int,
+    api: dict[str, dict[str, dict[str, float]]],
+    elapsed_seconds: float,
+    n_tokens: int,
+    pacing_share: float,
+) -> None:
+    """Wait out the rest of the time the batch's GitHub requests need to stay on pace."""
+    n_requests = int(sum(stage.get("github", {}).get("requests", 0) for stage in api.values()))
+    wait = _github_pacing_wait_seconds(n_requests, elapsed_seconds, n_tokens, pacing_share)
+    print(
+        f"Batch {batch_index} github pacing: {n_requests} requests, waited {wait:.0f} s "
+        f"to stay under {pacing_share:.0%} of the hourly quota"
+    )
+    _shutdown_requested.wait(wait)
+
+
+def _pause_while_github_tokens_low(
+    batch_index: int, github_tokens: list[str], pause_below_share: float
+) -> None:
+    """Check every token's remaining requests, and wait for the resets of any that run low."""
+    try:
+        with ThreadPoolExecutor(max_workers=len(github_tokens)) as executor:
+            limits = list(executor.map(github.get_core_rate_limit, github_tokens))
+    except OSError as e:
+        print(f"Batch {batch_index} github remaining: could not check the tokens ({e})")
+        return
+
+    lowest_remaining, _, lowest_reset = min(limits)
+    print(
+        f"Batch {batch_index} github remaining: lowest {lowest_remaining} of "
+        f"{GITHUB_REQUESTS_PER_TOKEN_PER_HOUR}, resets in "
+        f"{max(0.0, lowest_reset - time.time()) / 60:.0f} min"
+    )
+    low_resets = [
+        reset for remaining, limit, reset in limits if remaining < pause_below_share * limit
+    ]
+    if low_resets:
+        wait = max(0.0, max(low_resets) - time.time())
+        print(
+            f"Batch {batch_index} github pause: {len(low_resets)} tokens under "
+            f"{pause_below_share:.0%} of the hourly quota, waiting {wait / 60:.0f} min "
+            "for the reset"
+        )
+        _shutdown_requested.wait(wait)
+
+
 def _process_row_batches(
     row_batches: list[tuple[dict[str, Any], ...]],
     dataset_source_name: str,
@@ -1018,10 +1098,15 @@ def _process_row_batches(
     cycled_github_tokens: GitHubTokensCycler,
     open_alex_tokens: list[str],
     semantic_scholar_api_key: str,
+    github_tokens_file: str,
+    github_pacing_share: float,
+    github_pause_below_share: float,
 ) -> None:
     """Run the flow over each batch of rows, recording the batch as processed afterwards."""
     for batch_index, row_batch in enumerate(tqdm(row_batches, desc="Row Batches")):
+        batch_start = time.monotonic()
         batch_counts: dict[str, Any] | None = {}
+        batch_api_stats: dict[str, dict[str, dict[str, float]]] = {}
 
         try:
             # Start the flow
@@ -1039,6 +1124,7 @@ def _process_row_batches(
             )
             # Print the API stats on their own line, as JSON the timing script can parse
             if batch_counts is not None and (api := batch_counts.pop("api_stats", None)):
+                batch_api_stats = api
                 print(f"Batch {batch_index} api stats: {json.dumps(api)}")
             print(f"Batch {batch_index} counts: {batch_counts}")
 
@@ -1070,6 +1156,17 @@ def _process_row_batches(
             print("Shutdown requested — exiting after completing current batch.")
             break
 
+        # Keep the run within the GitHub quota: pace the batch, then pause if a token runs low
+        github_tokens = sorted(load_gh_tokens(github_tokens_file, report_expired=False))
+        _pace_github_requests(
+            batch_index,
+            batch_api_stats,
+            time.monotonic() - batch_start,
+            len(github_tokens),
+            github_pacing_share,
+        )
+        _pause_while_github_tokens_low(batch_index, github_tokens, github_pause_below_share)
+
 
 @app.command()
 def ingest(
@@ -1090,14 +1187,16 @@ def ingest(
         help="Path to the SQLite database file to use. Not needed with --dry-run.",
     ),
     batch_size: int = 500,
-    # Three GPU machines keep the model steps short next to the API lookups
-    gpu_workers: int = 3,
+    # Four GPU machines keep the model steps short next to the API lookups
+    gpu_workers: int = 4,
     use_coiled: bool = False,
     coiled_region: str = "us-west-2",
     github_tokens_file: str = DEFAULT_GITHUB_TOKENS_FILE,
     open_alex_tokens_file: str = DEFAULT_OPEN_ALEX_TOKENS_FILE,
     results_dir: Path = RESULTS_DIR,
     source_version: str = rs_graph_version,
+    github_pacing_share: float = DEFAULT_GITHUB_PACING_SHARE,
+    github_pause_below_share: float = DEFAULT_GITHUB_PAUSE_BELOW_SHARE,
     dry_run: bool = False,
 ) -> None:
     """
@@ -1150,6 +1249,8 @@ def ingest(
     print(f"Use Coiled: {use_coiled}")
     print(f"Coiled Region: {coiled_region}")
     print(f"GPU Workers: {gpu_workers}")
+    print(f"GitHub Pacing Share: {github_pacing_share}")
+    print(f"GitHub Pause Below Share: {github_pause_below_share}")
     print(f"GitHub Token Count: {len(cycled_github_tokens)}")
     print(f"Open Alex Token Count: {len(open_alex_tokens)}")
     print("-" * 80)
@@ -1183,6 +1284,9 @@ def ingest(
             cycled_github_tokens=cycled_github_tokens,
             open_alex_tokens=open_alex_tokens,
             semantic_scholar_api_key=semantic_scholar_api_key,
+            github_tokens_file=github_tokens_file,
+            github_pacing_share=github_pacing_share,
+            github_pause_below_share=github_pause_below_share,
         )
     finally:
         _close_coiled_clusters()
