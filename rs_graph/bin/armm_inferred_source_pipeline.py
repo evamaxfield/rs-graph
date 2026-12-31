@@ -529,7 +529,7 @@ def _warm_up_clusters(
     print("Starting the OpenAlex, GitHub and GPU clusters...")
     with ThreadPoolExecutor(max_workers=len(warm_up_tasks)) as executor:
         for future in [executor.submit(warm_up_task) for warm_up_task in warm_up_tasks]:
-            future.result()
+            future.result()  # type: ignore[unused-coroutine]
 
 
 ###############################################################################
