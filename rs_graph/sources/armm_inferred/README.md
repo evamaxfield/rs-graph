@@ -129,7 +129,9 @@ once in each), the flow does:
     `pair-errors.parquet`, and the rest of the batch counts. If a whole step fails (the flow
     raises, or an ARMM or ADAMM GPU task fails), the rows go to `failed-rows.parquet` instead,
     with the error and an attempt count. The next run retries them once (attempt 2); a batch
-    that fails twice is skipped with a log line and stays in the failed-rows file. A batch is
+    that fails twice is skipped with a log line and stays in the failed-rows file. Three failed
+    batches in a row stop the run (after recording the third), as something is likely broken.
+    A batch is
     not recorded at all when Ctrl+C stopped it, or when GitHub asked for a wait over 20 minutes
     (which stops the whole run), so it is redone. Each batch also prints a `Batch N api stats:`
     line with its API call counts.

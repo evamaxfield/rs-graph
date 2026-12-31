@@ -83,6 +83,8 @@ GITHUB_PAUSE_BELOW_SHARE = 0.10
 # Rows of a failed batch, and how often a batch is tried before its rows are set aside
 FAILED_ROWS_FILE_NAME = "failed-rows.parquet"
 MAX_BATCH_ATTEMPTS = 2
+# This many failed batches in a row stop the run, as something is likely broken for every batch
+MAX_CONSECUTIVE_FAILED_BATCHES = 3
 # Pairs that failed alone (for example in storage), with the reason
 PAIR_ERRORS_FILE_NAME = "pair-errors.parquet"
 
@@ -1164,6 +1166,7 @@ def _process_row_batches(
 ) -> None:
     """Run the flow over each batch of rows, recording each as processed or failed."""
     failed_rows_file = results_folder / FAILED_ROWS_FILE_NAME
+    consecutive_failed_batches = 0
     for batch_index, row_batch in enumerate(tqdm(row_batches, desc="Row Batches")):
         batch_start = time.monotonic()
         # Stays None unless the flow finishes, so a stopped or failed batch is not processed
@@ -1201,9 +1204,15 @@ def _process_row_batches(
             print("Error:", str(e))
             print(traceback.format_exc())
             _record_failed_rows(row_batch, str(e), batch_index, failed_rows_file)
+            consecutive_failed_batches += 1
+            if consecutive_failed_batches >= MAX_CONSECUTIVE_FAILED_BATCHES:
+                message = f"{consecutive_failed_batches} failed batches in a row"
+                print(f"Stopping the run on batch {batch_index}: {message}")
+                raise RuntimeError(message) from e
 
         # Rows reach the processed file only once the batch's storage is done
         if batch_counts is not None:
+            consecutive_failed_batches = 0
             _append_rows_to_parquet(
                 [
                     {"paper_doi": row["paper_doi"], "github_link": row["github_link"]}
