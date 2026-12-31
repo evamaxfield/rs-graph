@@ -1243,8 +1243,8 @@ def ingest(
         help="Path to the SQLite database file to use. Not needed with --dry-run.",
     ),
     batch_size: int = 500,
-    # Four GPU machines keep the model steps short next to the API lookups
-    gpu_workers: int = 4,
+    # Six GPU machines keep the model steps short next to the API lookups
+    gpu_workers: int = 6,
     use_coiled: bool = False,
     coiled_region: str = "us-west-2",
     github_tokens_file: str = DEFAULT_GITHUB_TOKENS_FILE,

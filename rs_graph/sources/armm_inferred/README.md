@@ -142,7 +142,7 @@ once in each), the flow does:
     If any token is under `GITHUB_PAUSE_BELOW_SHARE` (0.10) of its limit, print
     `Batch N github pause: ...` and wait for the latest of those resets. Ctrl+C ends either wait.
 
-`--gpu-workers` defaults to 4 GPU machines.
+`--gpu-workers` defaults to 6 GPU machines.
 
 Every match is stored whatever its confidence, so it can be subset later. A paper may have
 several repositories and a repository several papers. Results go to
