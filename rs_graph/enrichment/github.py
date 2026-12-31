@@ -119,6 +119,21 @@ class _CountingGhApi(GhApi):
                 raise
 
 
+@dataclass
+class CoreRateLimit:
+    remaining: int
+    limit: int
+    reset: float
+
+
+def get_core_rate_limit(github_api_key: str) -> CoreRateLimit:
+    """Return a token's remaining requests, limit and reset time (GitHub does not count it)."""
+    # _setup_gh_api gives the request the same timeout as every other GitHub call
+    api = _setup_gh_api(github_api_key)
+    core = api.rate_limit.get().resources.core  # type: ignore[attr-defined]
+    return CoreRateLimit(remaining=core.remaining, limit=core.limit, reset=float(core.reset))
+
+
 def _setup_gh_api(github_api_key: str | None = None) -> GhApi:
     """Create a GitHub API object."""
     # Bound every subsequent (blocking, urllib-backed) GitHub request so a

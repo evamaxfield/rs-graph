@@ -123,11 +123,26 @@ once in each), the flow does:
 9. Match developers and researchers (the ADAMM) and store the links. Pairs go to the
    `gpu_cluster` in one group per GPU worker, balanced by their number of developer-author
    combinations, and each group is scored in one model call.
-10. Record the batch's rows in the processed-rows cache, so a rerun skips them. A batch is
-    recorded even when it raised an error (as in the snowball sampling pipeline), but not when
-    Ctrl+C stopped it, or when GitHub asked for a wait over 20 minutes (which stops the whole
-    run), so it is redone. Each batch also prints a `Batch N api stats:` line with its API call
-    counts.
+10. Record the batch's rows. After storage they go to the processed-rows cache, so a rerun
+    skips them; a pair whose storage failed alone is skipped, with its reason in
+    `pair-errors.parquet`, and the rest of the batch counts. If a whole step fails (the flow
+    raises, or an ARMM or ADAMM GPU task fails), the rows go to `failed-rows.parquet` instead,
+    with the error and an attempt count. The next run retries them once (attempt 2); a batch
+    that fails twice is skipped with a log line and stays in the failed-rows file. Three failed
+    batches in a row stop the run (after recording the third), as something is likely broken.
+    A batch is
+    not recorded at all when Ctrl+C stopped it, or when GitHub asked for a wait over 20 minutes
+    (which stops the whole run), so it is redone. Each batch also prints a `Batch N api stats:`
+    line with its API call counts.
+11. Keep the run within GitHub's hourly quota. After each batch and its 1 s pause (but not
+    after the last batch), wait until the batch's GitHub requests (lookups plus details)
+    average at most `GITHUB_PACING_SHARE` (0.85) of the tokens' 5,000 an hour, printing
+    `Batch N github pacing: ...`. Then ask GitHub for each token's remaining requests
+    (`GET /rate_limit`, not counted against the quota), printing `Batch N github remaining: ...`.
+    If any token is under `GITHUB_PAUSE_BELOW_SHARE` (0.10) of its limit, print
+    `Batch N github pause: ...` and wait for the latest of those resets. Ctrl+C ends either wait.
+
+`--gpu-workers` defaults to 6 GPU machines.
 
 Every match is stored whatever its confidence, so it can be subset later. A paper may have
 several repositories and a repository several papers. Results go to
@@ -138,7 +153,22 @@ several repositories and a repository several papers. Results go to
 predictions.parquet            every match: DOI, repository, label, confidence, model name and version
 non-match-predictions.parquet  every non-match, for logging only (never stored in the database)
 processed-rows.parquet         paper_doi and github_link of every input row already run
+failed-rows.parquet            rows of failed batches: error, attempt, batch index and time
+pair-errors.parquet            pairs that failed alone in storage: step, error, batch and time
 ```
+
+To retry rows the run set aside after two failed attempts, remove them from the failed-rows file
+while that source's ingest is stopped, then resume (they get two new attempts):
+
+```python
+import polars as pl
+
+failed_file = "rs_graph/data/files/armm-inferred-source-pipeline/<versioned source>/failed-rows.parquet"
+pl.read_parquet(failed_file).filter(pl.col("attempt") < 2).write_parquet(failed_file)
+```
+
+To redo pairs listed in `pair-errors.parquet` (once their cause is fixed), anti-join them out of
+`processed-rows.parquet` the same way (its `paper_doi` is the resolved DOI, so match on `github_link` and the DOIs the input links used).
 
 Ctrl+C stops at the next safe point (before storage); press it twice to force quit.
 

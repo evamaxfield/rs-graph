@@ -24,13 +24,14 @@ import traceback
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 import typer
 from dotenv import load_dotenv
-from gh_tokens_loader import GitHubTokensCycler
+from gh_tokens_loader import GitHubTokensCycler, load_gh_tokens
 from prefect import flow, unmapped
 from sci_soft_models import binary_article_repo_em
 from tqdm import tqdm
@@ -72,9 +73,25 @@ NON_MATCH_PREDICTIONS_FILE_NAME = "non-match-predictions.parquet"
 PROCESSED_ROWS_FILE_NAME = "processed-rows.parquet"
 MISSING_REPOSITORIES_FILE_NAME = "missing-repositories.parquet"
 WARM_UP_TIMEOUT_SECONDS = 1800
+# GitHub's hourly request limit per token, and the share of it the run is paced to
+GITHUB_REQUESTS_PER_TOKEN_PER_HOUR = 5000
+GITHUB_PACING_SHARE = 0.85
+# A token with less than this share of its hourly limit left pauses the run until it resets
+GITHUB_PAUSE_BELOW_SHARE = 0.10
+# Rows of a failed batch, and how often a batch is tried before its rows are set aside
+FAILED_ROWS_FILE_NAME = "failed-rows.parquet"
+MAX_BATCH_ATTEMPTS = 2
+# This many failed batches in a row stop the run, as something is likely broken for every batch
+MAX_CONSECUTIVE_FAILED_BATCHES = 3
+# Pairs that failed alone (for example in storage), with the reason
+PAIR_ERRORS_FILE_NAME = "pair-errors.parquet"
 
 ###############################################################################
 # Helpers shared by the steps
+
+
+class BatchStepError(Exception):
+    """A whole step of a batch failed (not just one pair), so the batch counts as failed."""
 
 
 def _repository_key(repository: types.RepoParts | db_models.Repository) -> str:
@@ -512,7 +529,7 @@ def _warm_up_clusters(
     print("Starting the OpenAlex, GitHub and GPU clusters...")
     with ThreadPoolExecutor(max_workers=len(warm_up_tasks)) as executor:
         for future in [executor.submit(warm_up_task) for warm_up_task in warm_up_tasks]:
-            future.result()
+            future.result()  # type: ignore[unused-coroutine]
 
 
 ###############################################################################
@@ -531,8 +548,12 @@ def _armm_inferred_source_flow(  # noqa: C901
     cycled_github_tokens: GitHubTokensCycler,
     open_alex_tokens: list[str],
     semantic_scholar_api_key: str,
+    batch_index: int,
 ) -> dict[str, Any] | None:
     """Run one batch of rows; return the step counts, or None if stopped early.
+
+    A step that fails as a whole (for example a GPU task) raises, which fails the batch; a pair
+    that fails alone is skipped and recorded in the pair-errors file.
 
     With no `database_path` this is a dry run: it skips both database checks, the storage and
     the ADAMM, and writes its results to the dry-run folder it was given.
@@ -758,8 +779,7 @@ def _armm_inferred_source_flow(  # noqa: C901
     for pair_batch, future in zip(pair_batches, prediction_futures, strict=True):
         batch_predictions = future.result()
         if isinstance(batch_predictions, types.ErrorResult):
-            print(f"Scoring batch failed: {batch_predictions.error}")
-            continue
+            raise BatchStepError(f"Scoring batch failed: {batch_predictions.error}")
         scored.extend(
             (pair, prediction)
             for (pair, _), prediction in zip(pair_batch, batch_predictions, strict=True)
@@ -883,7 +903,7 @@ def _armm_inferred_source_flow(  # noqa: C901
         results_folder / NON_MATCH_PREDICTIONS_FILE_NAME,
     )
     # "completed" counts the matches whose stage-two lookups all worked, so a dry run shows it
-    counts = {
+    counts: dict[str, Any] = {
         "scored": len(scored),
         "matches": len(matched_pairs),
         "completed": len(ready_for_storage),
@@ -894,7 +914,6 @@ def _armm_inferred_source_flow(  # noqa: C901
         "repositories_stage_two_skipped": len(all_matched_repositories)
         - len(repositories_to_complete),
         **contributor_counts,
-        "stored": 0,
         "api_stats": {"lookup": lookup_api_stats, "details": details_api_stats},
     }
     if database_path is None:
@@ -913,11 +932,27 @@ def _armm_inferred_source_flow(  # noqa: C901
             print(
                 f"Error storing full details for {stored_pair.identifier}: {stored_pair.error}"
             )
+            # Only this pair is lost, so keep its reason in a file and go on with the batch
+            resolved_doi, repository_key = _stored_key(pair)
+            _append_rows_to_parquet(
+                [
+                    {
+                        "paper_doi": resolved_doi,
+                        "github_link": f"https://github.com/{repository_key}",
+                        "step": stored_pair.step,
+                        "error": stored_pair.error,
+                        "batch_index": batch_index,
+                        "timestamp": datetime.now(UTC),
+                    }
+                ],
+                results_folder / PAIR_ERRORS_FILE_NAME,
+            )
         else:
             stored_pairs.append(stored_pair)
     counts["stored"] = len(stored_pairs)
 
-    # Step 9: match developers and researchers (the ADAMM) and store the links
+    # Step 9: match developers and researchers (the ADAMM) and store the links; a failed GPU
+    # task raises from `future.result()` below, which fails the batch
     print("Matching developers and researchers...")
     dev_researcher_futures = match_devs_and_researchers_task.map(
         pairs=_balanced_lists(
@@ -993,8 +1028,10 @@ def _load_semantic_scholar_api_key() -> str:
         raise KeyError("Please set the SEMANTIC_SCHOLAR_API_KEY environment variable.") from e
 
 
-def _read_unprocessed_links(links_parquet_file: str, processed_rows_file: Path) -> pl.DataFrame:
-    """Read the links parquet, leaving out the rows a prior run of this source processed."""
+def _read_unprocessed_links(
+    links_parquet_file: str, processed_rows_file: Path, failed_rows_file: Path
+) -> pl.DataFrame:
+    """Read the links parquet, leaving out processed rows and rows that failed too often."""
     links_df = pl.read_parquet(links_parquet_file).select(
         "paper_doi", "alternate_dois", "github_link"
     )
@@ -1003,7 +1040,102 @@ def _read_unprocessed_links(links_parquet_file: str, processed_rows_file: Path) 
         processed_df = pl.read_parquet(processed_rows_file)
         links_df = links_df.join(processed_df, on=["paper_doi", "github_link"], how="anti")
         print(f"Skipped already-processed rows (from cache: {processed_rows_file}).")
+    if failed_rows_file.exists():
+        gave_up_df = (
+            pl.read_parquet(failed_rows_file)
+            .filter(pl.col("attempt") >= MAX_BATCH_ATTEMPTS)
+            .select("paper_doi", "github_link")
+        )
+        n_before = len(links_df)
+        links_df = links_df.join(gave_up_df, on=["paper_doi", "github_link"], how="anti")
+        print(
+            f"Skipped {n_before - len(links_df)} rows whose batch failed {MAX_BATCH_ATTEMPTS} "
+            f"times (see {failed_rows_file})."
+        )
     return links_df
+
+
+def _record_failed_rows(
+    row_batch: tuple[dict[str, Any], ...], error: str, batch_index: int, failed_rows_file: Path
+) -> None:
+    """Add a failed batch's rows to the failed-rows file, counting each row's attempts."""
+    previous_attempts: dict[tuple[str, str], int] = {}
+    if failed_rows_file.exists():
+        previous_attempts = {
+            (row["paper_doi"], row["github_link"]): row["attempt"]
+            for row in pl.read_parquet(failed_rows_file).iter_rows(named=True)
+        }
+    _append_rows_to_parquet(
+        [
+            {
+                "paper_doi": row["paper_doi"],
+                "github_link": row["github_link"],
+                "error": error,
+                "attempt": previous_attempts.get((row["paper_doi"], row["github_link"]), 0) + 1,
+                "batch_index": batch_index,
+                "timestamp": datetime.now(UTC),
+            }
+            for row in row_batch
+        ],
+        failed_rows_file,
+    )
+
+
+def _github_pacing_wait_seconds(
+    n_requests: int, elapsed_seconds: float, n_tokens: int
+) -> float:
+    """Return the wait that keeps a batch's requests within a share of the hourly limit."""
+    minimum_seconds = (
+        n_requests
+        * 3600
+        / (GITHUB_PACING_SHARE * n_tokens * GITHUB_REQUESTS_PER_TOKEN_PER_HOUR)
+    )
+    return max(0.0, minimum_seconds - elapsed_seconds)
+
+
+def _pace_github_requests(
+    batch_index: int,
+    api: dict[str, dict[str, dict[str, float]]],
+    elapsed_seconds: float,
+    n_tokens: int,
+) -> None:
+    """Wait out the rest of the time the batch's GitHub requests need to stay on pace."""
+    n_requests = int(sum(stage.get("github", {}).get("requests", 0) for stage in api.values()))
+    wait = _github_pacing_wait_seconds(n_requests, elapsed_seconds, n_tokens)
+    print(
+        f"Batch {batch_index} github pacing: {n_requests} requests, waited {wait:.0f} s "
+        f"to stay under {GITHUB_PACING_SHARE:.0%} of the hourly quota"
+    )
+    _shutdown_requested.wait(wait)
+
+
+def _pause_while_github_tokens_low(batch_index: int, github_tokens: list[str]) -> None:
+    """Check every token's remaining requests, and wait for the resets of any that run low."""
+    try:
+        with ThreadPoolExecutor(max_workers=len(github_tokens)) as executor:
+            limits = list(executor.map(github.get_core_rate_limit, github_tokens))
+    except OSError as e:
+        print(f"Batch {batch_index} github remaining: could not check the tokens ({e})")
+        return
+
+    lowest = min(limits, key=lambda rate_limit: rate_limit.remaining)
+    print(
+        f"Batch {batch_index} github remaining: lowest {lowest.remaining} of {lowest.limit}, "
+        f"resets in {max(0.0, lowest.reset - time.time()) / 60:.0f} min"
+    )
+    low_resets = [
+        rate_limit.reset
+        for rate_limit in limits
+        if rate_limit.remaining < GITHUB_PAUSE_BELOW_SHARE * rate_limit.limit
+    ]
+    if low_resets:
+        wait = max(0.0, max(low_resets) - time.time())
+        print(
+            f"Batch {batch_index} github pause: {len(low_resets)} tokens under "
+            f"{GITHUB_PAUSE_BELOW_SHARE:.0%} of the hourly quota, waiting {wait / 60:.0f} min "
+            "for the reset"
+        )
+        _shutdown_requested.wait(wait)
 
 
 def _process_row_batches(
@@ -1018,10 +1150,16 @@ def _process_row_batches(
     cycled_github_tokens: GitHubTokensCycler,
     open_alex_tokens: list[str],
     semantic_scholar_api_key: str,
+    github_tokens_file: str,
 ) -> None:
-    """Run the flow over each batch of rows, recording the batch as processed afterwards."""
+    """Run the flow over each batch of rows, recording each as processed or failed."""
+    failed_rows_file = results_folder / FAILED_ROWS_FILE_NAME
+    consecutive_failed_batches = 0
     for batch_index, row_batch in enumerate(tqdm(row_batches, desc="Row Batches")):
-        batch_counts: dict[str, Any] | None = {}
+        batch_start = time.monotonic()
+        # Stays None unless the flow finishes, so a stopped or failed batch is not processed
+        batch_counts: dict[str, Any] | None = None
+        batch_api_stats: dict[str, dict[str, dict[str, float]]] = {}
 
         try:
             # Start the flow
@@ -1036,15 +1174,16 @@ def _process_row_batches(
                 cycled_github_tokens=cycled_github_tokens,
                 open_alex_tokens=open_alex_tokens,
                 semantic_scholar_api_key=semantic_scholar_api_key,
+                batch_index=batch_index,
             )
             # Print the API stats on their own line, as JSON the timing script can parse
             if batch_counts is not None and (api := batch_counts.pop("api_stats", None)):
+                batch_api_stats = api
                 print(f"Batch {batch_index} api stats: {json.dumps(api)}")
             print(f"Batch {batch_index} counts: {batch_counts}")
 
         except github.GitHubRateLimitAbortError as e:
             # Leave the batch unrecorded so a rerun redoes it, and stop the whole run
-            batch_counts = None
             print(f"Stopping the run on batch {batch_index}: {e}")
             raise
 
@@ -1052,19 +1191,33 @@ def _process_row_batches(
             print(f"Something went wrong processing row batch {batch_index}.")
             print("Error:", str(e))
             print(traceback.format_exc())
+            _record_failed_rows(row_batch, str(e), batch_index, failed_rows_file)
+            consecutive_failed_batches += 1
+            if consecutive_failed_batches >= MAX_CONSECUTIVE_FAILED_BATCHES:
+                message = f"{consecutive_failed_batches} failed batches in a row"
+                print(f"Stopping the run on batch {batch_index}: {message}")
+                raise RuntimeError(message) from e
 
-        finally:
-            # Record the batch as processed, even after an error, unless it stopped early
-            if batch_counts is not None:
-                _append_rows_to_parquet(
-                    [
-                        {"paper_doi": row["paper_doi"], "github_link": row["github_link"]}
-                        for row in row_batch
-                    ],
-                    processed_rows_file,
-                )
+        # Rows reach the processed file only once the batch's storage is done
+        if batch_counts is not None:
+            consecutive_failed_batches = 0
+            _append_rows_to_parquet(
+                [
+                    {"paper_doi": row["paper_doi"], "github_link": row["github_link"]}
+                    for row in row_batch
+                ],
+                processed_rows_file,
+            )
 
         time.sleep(1)
+
+        # Keep the run within the GitHub quota: pace the batch, then pause if a token runs low
+        if batch_index < len(row_batches) - 1:
+            github_tokens = list(load_gh_tokens(github_tokens_file, report_expired=False))
+            _pace_github_requests(
+                batch_index, batch_api_stats, time.monotonic() - batch_start, len(github_tokens)
+            )
+            _pause_while_github_tokens_low(batch_index, github_tokens)
 
         if _shutdown_requested.is_set():
             print("Shutdown requested — exiting after completing current batch.")
@@ -1090,8 +1243,8 @@ def ingest(
         help="Path to the SQLite database file to use. Not needed with --dry-run.",
     ),
     batch_size: int = 500,
-    # Three GPU machines keep the model steps short next to the API lookups
-    gpu_workers: int = 3,
+    # Six GPU machines keep the model steps short next to the API lookups
+    gpu_workers: int = 6,
     use_coiled: bool = False,
     coiled_region: str = "us-west-2",
     github_tokens_file: str = DEFAULT_GITHUB_TOKENS_FILE,
@@ -1155,7 +1308,9 @@ def ingest(
     print("-" * 80)
 
     # Read the links and skip the rows a prior run of this source already processed
-    links_df = _read_unprocessed_links(links_parquet_file, processed_rows_file)
+    links_df = _read_unprocessed_links(
+        links_parquet_file, processed_rows_file, results_folder / FAILED_ROWS_FILE_NAME
+    )
 
     # Iter over rows in batches
     row_batches = list(itertools.batched(links_df.to_dicts(), batch_size))
@@ -1183,6 +1338,7 @@ def ingest(
             cycled_github_tokens=cycled_github_tokens,
             open_alex_tokens=open_alex_tokens,
             semantic_scholar_api_key=semantic_scholar_api_key,
+            github_tokens_file=github_tokens_file,
         )
     finally:
         _close_coiled_clusters()
